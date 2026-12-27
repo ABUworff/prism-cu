@@ -7,6 +7,7 @@ Windows 桌面 Computer Use 引擎与实时可视化覆盖层。单文件 Rust �
 - **18 个 `prism-*` 原子工具**：点击、输入、按键、滚动、拖拽、移动、等待各自独立命名，与批量步骤一一对应，减少模型猜测工具名。
 - **多步批量执行（`prism-batch`）**：一次下发有序动作序列，服务端在同一会话锁内串行执行，批内不做整树读取，末尾可附带一次截图或元素树。默认 `verify: "light"` 每步只做轻量校验、不等待界面静止（`"strict"` 默认每步等稳定 200ms），步骤可单独指定 `waitStableMs` 或用 `{"kind":"wait","ms":N}` 插入短停顿。
 - **后台窗口绑定（`prism-attach`）**：按 `pid` / `hwnd` 绑定目标窗口，后台模式走 UIA 语义或窗口消息（PostMessage），不动真实鼠标、不抢前台焦点；窗口最小化时也可投递支持的语义动作。后台同时支持 `ref` 与 `point{x,y}` 点位点击（优先 `child_at_point_in` 按目标窗口内几何定位子窗口，遮挡/最小化也能投中）；`prism-move` 在后台只移动覆盖层虚拟光标；`prism-type` 带 `ref` 时后台优先用 `WM_SETTEXT` 纯消息毫秒级直写原生文本框（原生 `EDIT` 的 ValuePattern 会激活窗口），非原生控件回退 ValuePattern 并立即恢复原前台焦点，全程不调用 SetFocus 抢焦点，仅在显式 `mode: "pointer"` 时才拉起最小化窗口。后台写后校验采用短间隔早退轮询（命中即返回），快捷键投递成功即判定送达；防无效点击默认允许同目标 3 次零变化点击、第 4 次拦截（`INVALID_CLICK_SUPPRESSED`）。
+- **前台瞬时借道与键盘守护（用户打字不被抢）**：`prism-attach` 传 `background: false` 并以 `mode: "pointer"` 动作时，前台操作无需长时间占用桌面：鼠标点击/拖拽/滚动用真鼠标瞬时借道执行，完成即把物理光标归位并归还用户原前台窗口；打字优先向目标原生编辑框定向投递 `WM_PASTE`（不拉前台、不动光标、不动全局焦点），仅自绘/富文本输入框才借道前台发 `Ctrl+V`；组合键与前台借道全程开启临时键盘守护，用户在借道期间敲下的物理按键会被暂存而不发往目标窗口，待归还用户原前台与原焦点子控件后按原顺序立即重放。发全局按键前会二次校验目标仍持有前台（抢不到宁可取消也不发向其它窗口）；Esc 与急停始终放行，守护钩子最长 1.5 秒自动卸载兜底。
 - **双通道感知**：
   - 控件树：`prism-look` 返回跨步稳定的元素 `ref`（形如 `@s{n}:{index}`），支持过滤、分页上限和 `diffFrom` 增量。
   - 视觉截图：`prism-screenshot` 直接回传 PNG base64 与窗口屏幕矩形（供模型看图给坐标），`prism-read` 返回带元素编号标注的截图。
@@ -84,7 +85,7 @@ MCP stdio 模式下：stdout 只输出 JSON-RPC 消息，stderr 输出启动横�
 - `point` 与 `x, y` 使用**屏幕 DIP 坐标**（与窗口几何 `window.x/y` 同一坐标系）。模型读 `prism-screenshot` 返回的图像后，换算公式为：
   `x = screenRect.x + 图像像素x * screenRect.w / width`，`y` 同理。
 - `ref` 形如 `@s{n}:{index}`，跨步稳定：窗口移动、缩放、最小化或 DPI 变化不会让 `ref` 失效；只有元素消失或窗口结构真实变化后才返回 `STALE_REF`，此时重新 `prism-look` 获取即可。
-- `mode` 可选：`auto`（默认，目标不在前台时自动转后台通道且不拉起窗口）/ `background`（或 `postmessage`）/ `uia` / `pointer`（显式前台通道，目标最小化时会先还原并激活）。
+- `mode` 可选：`auto`（默认，后台绑定或目标不在前台时优先走后台/消息通道）/ `background`（或 `postmessage`）/ `uia` / `pointer`（显式前台瞬时借道通道，配 `background: false` 绑定时支持键盘守护与光标/前台归位）。
 - 后台通道与后台批量不抢占真实鼠标与前台焦点，也不会因为用户移动物理鼠标而中途让路或打断批量。
 - `prism-batch` 的 `actions` 每项用 `kind` 指定动作类型，支持 `click`、`doubleClick`、`rightClick`、`move`、`drag`、`scroll`、`type`（或 `text`）、`key`、`wait`；步骤可带 `mode`、`waitStableMs`、`cursor`，`text`/`key` 也可带 `ref` 指定目标。`endWith` 设为 `"screenshot"` 可在批末直接带回一帧截图，设为 `"look"` 可带回最新元素数组，省去一次工具往返。
 
