@@ -61,6 +61,8 @@ mod windows_impl {
         real_pointer: bool,
         /// 最近一次成功点击目标的 DIP 坐标，供随后打字优先定向到刚点击的输入框。
         last_click_px: Option<(i32, i32)>,
+        /// 实验性 sidecar 会话（仅 attach 时目标为本进程 launch 的子进程且开关开启才持有）。
+        sidecar: Option<std::sync::Arc<crate::sidecar::SidecarSession>>,
     }
 
     impl NativeDesktop {
@@ -86,6 +88,7 @@ mod windows_impl {
                 last_seen_cursor: input::cursor_pos(),
                 real_pointer: false,
                 last_click_px: None,
+                sidecar: None,
             })
         }
 
@@ -201,11 +204,49 @@ mod windows_impl {
             // 绑定即刷新“用户输入”基线，避免刚 attach 就被旧光标位置误判为用户接管。
             self.last_seen_cursor = input::cursor_pos();
             // 无论 background 取值如何，绑定本身绝不拉起或激活目标窗口，保持用户当前前台与焦点不变。
+            self.sidecar = if background && crate::sidecar::switch_enabled() {
+                crate::sidecar::session_for_pid(pid)
+            } else {
+                None
+            };
             Ok(())
         }
 
         fn bound_target(&self) -> Option<TargetBinding> {
             self.pinned.or(self.binding)
+        }
+
+        /// 实验性 sidecar 路由：仅在后台模式、开关开启且目标由本进程 launch 托管时启用。
+        fn active_sidecar(&self) -> Option<std::sync::Arc<crate::sidecar::SidecarSession>> {
+            if !self.background || !crate::sidecar::switch_enabled() {
+                return None;
+            }
+            let bound = self.bound_target()?;
+            if let Some(s) = self
+                .sidecar
+                .clone()
+                .filter(|s| s.pid() == bound.pid && s.is_ready())
+            {
+                return Some(s);
+            }
+            crate::sidecar::session_for_pid(bound.pid)
+        }
+
+        fn sidecar_text_target(&self, root_hwnd: u64, index: Option<usize>) -> u64 {
+            let by_index = index.and_then(|idx| {
+                self.last_nodes
+                    .iter()
+                    .find(|node| node.index == idx)
+                    .map(|node| (node.x + node.w / 2, node.y + node.h / 2))
+            });
+            let point = by_index.or(self.last_click_px);
+            if let Some((x, y)) = point {
+                let (px, py) = self.px(x, y);
+                if let Some(child) = uia::child_at_point_in(root_hwnd, px, py) {
+                    return child;
+                }
+            }
+            0
         }
 
         /// 真实鼠标瞬时借道：借用前台执行真鼠标输入后归还光标与用户原前台窗口。
@@ -1195,6 +1236,22 @@ mod windows_impl {
             count: u32,
         ) -> CuResult<&'static str> {
             self.ensure_target()?;
+            if let Some(sc) = self.active_sidecar() {
+                if let Some(bound) = self.bound_target() {
+                    let (px, py) = self.px(x, y);
+                    let btn = match button {
+                        MouseButton::Left => 0,
+                        MouseButton::Right => 1,
+                        MouseButton::Middle => 2,
+                    };
+                    if sc.click(bound.hwnd, px, py, btn, count.max(1)).is_ok() {
+                        self.cursor = Point { x, y };
+                        self.cursor_virtual = true;
+                        self.last_click_px = Some((x, y));
+                        return Ok("sidecar");
+                    }
+                }
+            }
             self.zero_focus_point_click(x, y, button, count)
         }
 
@@ -1288,10 +1345,41 @@ mod windows_impl {
             index: Option<usize>,
             text: &str,
         ) -> CuResult<&'static str> {
+            if !text.is_empty() {
+                if let Some(sc) = self.active_sidecar() {
+                    if let Some(bound) = self.bound_target() {
+                        let target = self.sidecar_text_target(bound.hwnd, index);
+                        match sc.insert_text(bound.hwnd, target, text) {
+                            Ok(()) => {
+                                std::thread::sleep(std::time::Duration::from_millis(30));
+                                return Ok("sidecar");
+                            }
+                            Err(crate::sidecar::TextInsertError::NotApplied(err)) => {
+                                tracing::debug!(%err, "sidecar 文本写入未生效，回落原后台路径");
+                            }
+                            Err(crate::sidecar::TextInsertError::Partial(err)) => {
+                                return Err(CuError::VerifyFailed {
+                                    expected: format!("写入 {} 个字符", text.chars().count()),
+                                    actual: format!("sidecar 文本部分分块写入中断：{err}"),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
             self.background_type_verified(index, text)
         }
 
         fn background_key(&mut self, keys: &str) -> CuResult<&'static str> {
+            if let Some(sc) = self.active_sidecar() {
+                if let Some((vk, mods)) = crate::sidecar::key_chord_spec(keys) {
+                    if let Some(bound) = self.bound_target() {
+                        if sc.key(bound.hwnd, bound.hwnd, vk, mods).is_ok() {
+                            return Ok("sidecar");
+                        }
+                    }
+                }
+            }
             self.background_key_verified(keys)
         }
     }

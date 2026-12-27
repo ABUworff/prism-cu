@@ -21,6 +21,8 @@ pub mod native;
 #[cfg(all(feature = "native", target_os = "windows"))]
 pub mod safety;
 #[cfg(all(feature = "native", target_os = "windows"))]
+pub mod sidecar;
+#[cfg(all(feature = "native", target_os = "windows"))]
 pub mod uia;
 
 pub use backend::{

@@ -5,6 +5,7 @@ members = [
   "crates/cu",
   "crates/mcp",
   "crates/app",
+  "crates/vinput",
 ]
 
 [workspace.package]

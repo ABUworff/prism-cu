@@ -234,9 +234,19 @@ node tools/e2e-mcp-selftest.mjs
 ./target/release/prism-cu.exe --selftest
 ```
 
+### 实验性原生 sidecar 输入开关（默认关闭）
+
+非浏览器自绘程序的后台输入可选用进程内 sidecar 通道，需同时满足：
+
+1. 设置环境变量 `PRISM_CU_SIDECAR=1`（未设置时行为与关闭完全一致）；
+2. 通过 `prism_cu::sidecar::launch` 拉起子进程，DLL 位于主程序同目录 `prism_vinput.dll` 或由 `PRISM_CU_SIDECAR_DLL` 指定。只允许注入本进程亲手拉起的非浏览器、非系统子进程，浏览器与外壳进程在硬黑名单内。
+
+开启且已注入会话绑定到后台 `attach` 后，`background_point_click` / `background_type` / `background_key` 优先返回 `"sidecar"` 通道，失败或会话禁用时自动回落原后台路径；关闭开关或释放会话只把共享内存 `enabled` 置 0 透传，不强行卸载 DLL。屏外端到端测试：`cargo build -p prism-vinput` 后，设 `PRISM_CU_DESKTOP_TESTS=1` 与 `PRISM_CU_SIDECAR_TEST_EXE` 运行 `cargo test -p prism-cu --features native --test sidecar_switch`。
+
 ## 目录结构
 
 - `crates/cu`：会话引擎、UIA 与原生截图/输入后端、零焦点路由、键盘守护、安全护栏与 18 个工具注册。
+- `crates/vinput`：可选编译的 sidecar DLL（`prism_vinput.dll`），不链入主程序，由实验开关显式拉起加载。
 - `crates/mcp`：精简 MCP JSON-RPC stdio 服务实现（并发处理、请求取消）。
 - `crates/shared`：共享数据结构（动作、目标、快照、元素模型）。
 - `crates/app`：`prism-cu.exe` 桌面程序（tao + wry WebView2 主窗口与穿透覆盖层、辉光与事件桥接、多实例辉光协调、自检）。
