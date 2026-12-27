@@ -126,10 +126,6 @@ thread_local! {
     static AGENT_CAPTURE: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
 }
 
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn CloseHandle(h: *mut c_void) -> BOOL;
-}
 
 #[link(name = "user32")]
 unsafe extern "system" {
@@ -790,7 +786,7 @@ unsafe fn do_text(root: HWND, s: &SharedState) -> i32 {
             }
         }
         unsafe {
-            send_checked(target, WM_KEYUP, vk as usize, ((sc | 1 | 0xC000_0000u32) as isize)).is_some()
+            send_checked(target, WM_KEYUP, vk as usize, (sc | 1 | 0xC000_0000u32) as isize).is_some()
         }
     };
 
@@ -811,7 +807,7 @@ unsafe fn do_text(root: HWND, s: &SharedState) -> i32 {
                     break;
                 }
                 if unsafe { send_checked(target, WM_CHAR, c as usize, lp_down) }.is_none() {
-                    let _ = send_checked(target, WM_KEYUP, 0xE7, ((sc | 1 | 0xC000_0000u32) as isize));
+                    let _ = send_checked(target, WM_KEYUP, 0xE7, (sc | 1 | 0xC000_0000u32) as isize);
                     return -31100 - idx as i32;
                 }
                 idx += 1;
@@ -819,7 +815,7 @@ unsafe fn do_text(root: HWND, s: &SharedState) -> i32 {
             if idx == start_run {
                 return -31200;
             }
-            if unsafe { send_checked(target, WM_KEYUP, 0xE7, ((sc | 1 | 0xC000_0000u32) as isize)) }.is_none() {
+            if unsafe { send_checked(target, WM_KEYUP, 0xE7, (sc | 1 | 0xC000_0000u32) as isize) }.is_none() {
                 return -31300;
             }
         } else {
@@ -842,7 +838,7 @@ unsafe fn do_text(root: HWND, s: &SharedState) -> i32 {
             };
             if need_shift {
                 let sc_sh = unsafe { MapVirtualKeyW(VK_SHIFT.0 as u32, MAP_VIRTUAL_KEY_TYPE(0)) } << 16;
-                if unsafe { send_checked(target, WM_KEYDOWN, VK_SHIFT.0 as usize, ((sc_sh | 1) as isize)) }.is_none() {
+                if unsafe { send_checked(target, WM_KEYDOWN, VK_SHIFT.0 as usize, (sc_sh | 1) as isize) }.is_none() {
                     return -31400 - idx as i32;
                 }
             }
