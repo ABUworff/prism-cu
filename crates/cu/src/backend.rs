@@ -283,6 +283,18 @@ pub trait CuBackend: Send {
     }
     /// 强制前台控制前：目标若最小化/隐藏则拉起（还原/显示并尝试带到前台）。默认无操作。
     fn ensure_foreground_window(&mut self) {}
+    /// 前台防抢模式：开启后前台/pointer 步骤不因用户物理鼠标移动让路死等，
+    /// 真桌面后端开启；无头模拟后端默认 false 以保留确定性的让路测试行为。
+    fn foreground_guard_enabled(&self) -> bool {
+        false
+    }
+    /// 显式 pointer 通道是否要求真实鼠标输入（SendInput）而非纯窗口消息。
+    fn set_real_pointer(&mut self, _real: bool) {}
+    /// 将绑定目标拉到前台（可见但非前台时自动激活），供 pointer 通道借用前台。
+    fn ensure_target_foreground(&mut self) -> CuResult<()> {
+        self.ensure_foreground_window();
+        Ok(())
+    }
     /// 窗口是否最小化（供会话决定是否拉起）；默认 false。
     fn is_hidden(&self) -> bool {
         false

@@ -646,7 +646,10 @@ impl Session {
 
         // 5.5 只有显式 mode=pointer 才允许拉起最小化/隐藏窗口并带到前台；
         // auto 与 background 绝不还原最小化窗口、绝不抢用户前台焦点。
-        if opts.mode == ModeHint::Pointer && !self.backend.is_background() {
+        if opts.mode == ModeHint::Pointer
+            && !self.backend.is_background()
+            && !self.backend.foreground_guard_enabled()
+        {
             self.backend.ensure_foreground_window();
         }
 
@@ -697,8 +700,12 @@ impl Session {
         }
 
         // 9. 用户接管：让出 → 等静默 → 自动恢复 → 继续执行本步（同一 stepSeq）。
-        // 后台/auto 非前台步骤不检测物理鼠标位移：用户正常使用鼠标不应打断后台批量。
-        if mode != "background" && !self.backend.is_background() && self.backend.poll_user_input() {
+        // 后台步骤与前台防抢模式下不因物理鼠标移动让路：用户正常用鼠标不应打断 agent 操作。
+        if !self.backend.foreground_guard_enabled()
+            && mode != "background"
+            && !self.backend.is_background()
+            && self.backend.poll_user_input()
+        {
             self.emit_step_yielded(kind, "user-input", Some(&turn_id), Some(step_seq));
             match self.wait_user_idle().await {
                 Ok(()) => {}
@@ -764,7 +771,7 @@ impl Session {
                     reason: "用户按 Esc 中止了桌面操作".into(),
                 });
             }
-            if matches!(err, CuError::Yielded { .. }) {
+            if matches!(err, CuError::Yielded { .. }) && !self.backend.foreground_guard_enabled() {
                 self.emit_step_yielded(kind, "user-input", Some(&turn_id), Some(step_seq));
                 let _ = self.wait_user_idle().await;
                 events::request_resume("auto");
@@ -989,6 +996,7 @@ impl Session {
         turn_id: &str,
         step_seq: u64,
     ) -> CuResult<()> {
+        self.backend.set_real_pointer(*mode == "pointer");
         match action {
             Action::Observe => {
                 *method = "observe";
@@ -1007,7 +1015,11 @@ impl Session {
                             reason: "等待被急停中断".into(),
                         });
                     }
-                    if *mode != "background" && !self.backend.is_background() && self.backend.poll_user_input() {
+                    if !self.backend.foreground_guard_enabled()
+                        && *mode != "background"
+                        && !self.backend.is_background()
+                        && self.backend.poll_user_input()
+                    {
                         self.emit_step_yielded("wait", "user-input", Some(turn_id), Some(step_seq));
                         self.wait_user_idle().await?;
                         events::request_resume("auto");
@@ -1029,16 +1041,11 @@ impl Session {
                 if *mode == "background"
                     || (!self.backend.target_foreground() && opts.mode == ModeHint::Auto)
                 {
-                    // Move 只更新覆盖层虚拟光标，不移动真实系统指针，后台可直接移动。
                     self.backend.move_to(x, y)?;
                     *mode = "background";
                     *method = "virtual-cursor";
                 } else {
-                    if !self.backend.target_foreground() {
-                        return Err(CuError::TargetNotForeground {
-                            title: self.foreground_title(),
-                        });
-                    }
+                    self.prepare_pointer_foreground(opts)?;
                     self.backend.move_to(x, y)?;
                     *mode = "pointer";
                     *method = "pointer";
@@ -1049,15 +1056,7 @@ impl Session {
                 let (fx, fy) = self.resolve_target(from)?;
                 let (tx, ty) = self.resolve_target(to)?;
                 let mut background = *mode == "background";
-                if !background && !self.backend.target_foreground() {
-                    if opts.mode == ModeHint::Auto {
-                        background = true;
-                    } else {
-                        return Err(CuError::TargetNotForeground {
-                            title: self.foreground_title(),
-                        });
-                    }
-                }
+                self.resolve_pointer_route(opts, &mut background)?;
                 if background {
                     *method = self.backend.background_drag(
                         Point { x: fx, y: fy },
@@ -1085,15 +1084,7 @@ impl Session {
                     None => (None, (self.cursor.x, self.cursor.y)),
                 };
                 let mut background = *mode == "background";
-                if !background && !self.backend.target_foreground() {
-                    if opts.mode == ModeHint::Auto {
-                        background = true;
-                    } else {
-                        return Err(CuError::TargetNotForeground {
-                            title: self.foreground_title(),
-                        });
-                    }
-                }
+                self.resolve_pointer_route(opts, &mut background)?;
                 if background {
                     *method = self.backend.background_scroll(index_opt, x, y, *dx, *dy)?;
                     *mode = "background";
@@ -1106,15 +1097,7 @@ impl Session {
             }
             Action::Type { text } => {
                 let mut background = *mode == "background";
-                if !background && !self.backend.target_foreground() {
-                    if opts.mode == ModeHint::Auto {
-                        background = true;
-                    } else {
-                        return Err(CuError::TargetNotForeground {
-                            title: self.foreground_title(),
-                        });
-                    }
-                }
+                self.resolve_pointer_route(opts, &mut background)?;
                 if background {
                     let index = self.input_target_index.take().or_else(|| {
                         self.elements
@@ -1133,15 +1116,7 @@ impl Session {
             }
             Action::Key { keys } => {
                 let mut background = *mode == "background";
-                if !background && !self.backend.target_foreground() {
-                    if opts.mode == ModeHint::Auto {
-                        background = true;
-                    } else {
-                        return Err(CuError::TargetNotForeground {
-                            title: self.foreground_title(),
-                        });
-                    }
-                }
+                self.resolve_pointer_route(opts, &mut background)?;
                 if background {
                     *method = self.backend.background_key(keys)?;
                     *mode = "background";
@@ -1155,6 +1130,42 @@ impl Session {
         }
     }
 
+    /// 解析非前台时的 pointer 通道走向：auto 转后台；显式 pointer 在防抢模式下保留 pointer，
+    /// 由后端借道器在执行时记录用户原前台、临时拉起目标并在结束后归还，避免路由层提前改写 prev_fg。
+    fn resolve_pointer_route(
+        &mut self,
+        opts: &StepOptions,
+        background: &mut bool,
+    ) -> CuResult<()> {
+        if *background || self.backend.target_foreground() {
+            return Ok(());
+        }
+        if opts.mode == ModeHint::Pointer && self.backend.foreground_guard_enabled() {
+            return Ok(());
+        }
+        if opts.mode == ModeHint::Auto {
+            *background = true;
+        }
+        Ok(())
+    }
+
+    fn pointer_not_foreground_allowed(&self, opts: &StepOptions) -> bool {
+        opts.mode == ModeHint::Pointer && self.backend.foreground_guard_enabled()
+    }
+
+    fn prepare_pointer_foreground(&mut self, opts: &StepOptions) -> CuResult<()> {
+        let mut background = false;
+        self.resolve_pointer_route(opts, &mut background)?;
+        if background
+            || (!self.backend.target_foreground() && !self.pointer_not_foreground_allowed(opts))
+        {
+            return Err(CuError::TargetNotForeground {
+                title: self.foreground_title(),
+            });
+        }
+        Ok(())
+    }
+
     fn execute_click(
         &mut self,
         target: &Target,
@@ -1165,17 +1176,14 @@ impl Session {
         opts: &StepOptions,
     ) -> CuResult<()> {
         let mut background = *mode == "background";
-        if !background && !self.backend.target_foreground() {
-            match opts.mode {
-                ModeHint::Auto => {
-                    background = true;
-                }
-                _ => {
-                    return Err(CuError::TargetNotForeground {
-                        title: self.foreground_title(),
-                    });
-                }
-            }
+        self.resolve_pointer_route(opts, &mut background)?;
+        if !background
+            && !self.backend.target_foreground()
+            && !self.pointer_not_foreground_allowed(opts)
+        {
+            return Err(CuError::TargetNotForeground {
+                title: self.foreground_title(),
+            });
         }
         if background {
             match target {

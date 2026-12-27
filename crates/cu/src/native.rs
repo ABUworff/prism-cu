@@ -57,6 +57,8 @@ mod windows_impl {
         cursor_virtual: bool,
         /// 上次记录到的真实光标位置（物理像素）：`poll_user_input` 比较位移 >2px 视为用户接管。
         last_seen_cursor: Point,
+        /// 显式 pointer 通道是否要求真实鼠标 SendInput（瞬时借道并归位）。
+        real_pointer: bool,
     }
 
     impl NativeDesktop {
@@ -80,19 +82,25 @@ mod windows_impl {
                 cursor: Point::default(),
                 cursor_virtual: false,
                 last_seen_cursor: input::cursor_pos(),
+                real_pointer: false,
             })
         }
 
         /// 前台窗口的进程 → computer-use-rs 的 pid 查询，避免同名应用串用会话。
+        /// list_apps 未收录的进程（部分桌面应用）回退直接按 pid 查询窗口验证可用性。
         fn resolve_app(&mut self, pid: u32) -> CuResult<String> {
+            let query = format!("pid:{pid}");
             let apps = self
                 .computer
                 .list_apps()
                 .map_err(|e| CuError::UiaUnavailable(format!("list_apps 失败：{e}")))?;
-            apps.iter()
-                .find(|app| app.pid == Some(pid))
-                .map(|_| format!("pid:{pid}"))
-                .ok_or(CuError::NoForegroundWindow)
+            if apps.iter().any(|app| app.pid == Some(pid)) {
+                return Ok(query);
+            }
+            match self.computer.list_windows(&query) {
+                Ok(windows) if !windows.is_empty() => Ok(query),
+                _ => Err(CuError::NoForegroundWindow),
+            }
         }
 
         /// 读一次目标窗口并做好安全与换算准备；所有动作前都走这里。
@@ -102,6 +110,13 @@ mod windows_impl {
         fn target(&mut self) -> CuResult<(WindowMeta, String, f64)> {
             if let Some(bound) = self.pinned {
                 return self.target_for(bound.pid, Some(bound.hwnd));
+            }
+            if !self.background && std::env::var("PRISM_CU_TARGET_PID").is_err() {
+                if let Some(bound) = self.binding {
+                    if !self.target_foreground() && uia::geometry(bound.hwnd).is_some() {
+                        return self.target_for(bound.pid, Some(bound.hwnd));
+                    }
+                }
             }
             if let Some(pid) = std::env::var("PRISM_CU_TARGET_PID")
                 .ok()
@@ -193,17 +208,29 @@ mod windows_impl {
             self.pinned.or(self.binding)
         }
 
-        /// 非后台 pointer 动作的前台校验：目标不在前台时不得向别的窗口注入输入。
-        fn ensure_foreground(&self) -> CuResult<()> {
-            if self.background || self.target_foreground() {
-                return Ok(());
+        /// 非后台键盘输入的前台准备：防抢模式下目标不在前台时自动激活目标窗口。
+        fn ensure_foreground(&mut self) -> CuResult<()> {
+            self.ensure_target_foreground()
+        }
+
+        /// 真实鼠标瞬时借道：借用前台执行真鼠标输入后归还光标与用户原前台窗口。
+        fn with_real_pointer<T>(
+            &mut self,
+            f: impl FnOnce() -> CuResult<T>,
+        ) -> CuResult<T> {
+            let prev_fg = uia::foreground().map(|w| w.id);
+            let target_id = self.bound_target().map(|b| b.hwnd);
+            self.ensure_target_foreground()?;
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            let result = f();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            if let Some(prev) = prev_fg {
+                if Some(prev) != target_id && uia::foreground().map(|w| w.id) != Some(prev) {
+                    let _ = uia::restore_foreground_window(prev);
+                }
             }
-            let title = self
-                .window
-                .as_ref()
-                .map(|window| window.title.clone())
-                .unwrap_or_default();
-            Err(CuError::TargetNotForeground { title })
+            self.last_seen_cursor = input::cursor_pos();
+            result
         }
 
         /// DIP → 物理像素。
@@ -228,13 +255,37 @@ mod windows_impl {
             let Some(bound) = self.bound_target() else {
                 return;
             };
+            if self.background {
+                return;
+            }
             // 需要强制前台控制时，目标若最小化/隐藏则拉起（还原+显示+激活）。
             if crate::uia::restore_if_minimized_or_hidden(bound.hwnd) {
                 std::thread::sleep(std::time::Duration::from_millis(120));
                 let _ = crate::uia::activate(bound.hwnd);
                 self.last_nodes.clear();
                 self.last_geometry = None; // 让会话触发一次几何刷新（元素坐标按还原后重算）
+            } else if !self.target_foreground() {
+                let _ = crate::uia::force_foreground_window(bound.hwnd);
             }
+        }
+
+        fn foreground_guard_enabled(&self) -> bool {
+            !self.background
+        }
+
+        fn set_real_pointer(&mut self, real: bool) {
+            self.real_pointer = real;
+        }
+
+        fn ensure_target_foreground(&mut self) -> CuResult<()> {
+            if self.background || self.target_foreground() {
+                return Ok(());
+            }
+            if let Some(bound) = self.bound_target() {
+                crate::uia::restore_if_minimized_or_hidden(bound.hwnd);
+                crate::uia::activate(bound.hwnd)?;
+            }
+            Ok(())
         }
 
         fn is_hidden(&self) -> bool {
@@ -405,17 +456,21 @@ mod windows_impl {
                 self.background_point_click(x, y, button, count)?;
                 return Ok(());
             }
-            self.ensure_foreground()?;
             let (px, py) = self.px(x, y);
+            // 显式 pointer 通道：直接真鼠标瞬时借道，确保自绘控件/画布也能正常收到点击。
+            if self.real_pointer {
+                self.with_real_pointer(|| input::click_at(Point { x: px, y: py }, button, count))?;
+                self.cursor = Point { x, y };
+                self.cursor_virtual = true;
+                return Ok(());
+            }
+            // auto 且目标在前台：先试不动光标的轻量路径，失败再回退真鼠标瞬时借道。
             let app = self.app.clone().ok_or(CuError::NoForegroundWindow)?;
             let pid = self
                 .bound_target()
                 .map(|bound| bound.pid)
                 .or_else(|| self.window.as_ref().map(|window| window.pid))
                 .ok_or(CuError::NoForegroundWindow)?;
-            // 第二光标口径（用户 2026-12-19）：点击也不移动真实系统光标。
-            // ① 命中文本类控件 → UIA SetFocus；② 其它元素 → 语义点击（BM_CLICK / UIA / 窗口消息）；
-            // ③ 其余 → 向该点所在目标进程窗口 PostMessage 鼠标消息。三条路径都不碰真实指针。
             let hit = self.computer.state(&app).and_then(|state| {
                 state
                     .elements
@@ -448,8 +503,6 @@ mod windows_impl {
                     "text field" | "document" | "edit" | "text area"
                 );
                 if editable && button == MouseButton::Left && count <= 1 {
-                    // 按元素索引走 UIA SetFocus（不依赖屏幕点命中：覆盖层常驻置顶时
-                    // ElementFromPoint 可能命中覆盖层而不是目标控件）。
                     if self.focus(index).is_ok() {
                         self.cursor = Point { x, y };
                         return Ok(());
@@ -467,23 +520,15 @@ mod windows_impl {
                 self.cursor = Point { x, y };
                 return Ok(());
             }
-            Err(CuError::BackgroundUnsupported(
-                "不可移动真实光标：该点位无法用窗口消息送达点击".into(),
-            ))
+            self.with_real_pointer(|| input::click_at(Point { x: px, y: py }, button, count))?;
+            self.cursor = Point { x, y };
+            self.cursor_virtual = true;
+            Ok(())
         }
 
         fn move_to(&mut self, x: i32, y: i32) -> CuResult<()> {
             self.ensure_target()?;
-            // Move 只更新逻辑光标（覆盖层自绘），本来就不移动真实系统指针；
-            // 后台模式下直接改逻辑光标，无需激活前台。
-            if self.background {
-                self.cursor = Point { x, y };
-                self.cursor_virtual = true;
-                return Ok(());
-            }
-            self.ensure_foreground()?;
-            // 第二光标口径（用户 2026-12-19）：Move 只更新逻辑光标（覆盖层画 agent 自己的
-            // 动画光标），绝不调用 SetCursorPos / SendInput，真实系统指针保持不动。
+            // Move 只更新覆盖层逻辑光标，不移动真实系统指针。
             self.cursor = Point { x, y };
             self.cursor_virtual = true;
             Ok(())
@@ -496,10 +541,18 @@ mod windows_impl {
                     "后台模式不支持指针拖拽，请改用后台拖拽语义路径（background_drag）".into(),
                 ));
             }
-            self.ensure_foreground()?;
-            // 第二光标口径：不移动真实光标，拖拽走窗口消息（与后台拖拽同一路径）。
-            self.background_drag(from, to)?;
+            if !self.real_pointer && self.background_drag(from, to).is_ok() {
+                self.cursor = to;
+                self.cursor_virtual = true;
+                return Ok(());
+            }
+            let (fx, fy) = self.px(from.x, from.y);
+            let (tx, ty) = self.px(to.x, to.y);
+            self.with_real_pointer(|| {
+                input::drag_between(Point { x: fx, y: fy }, Point { x: tx, y: ty })
+            })?;
             self.cursor = to;
+            self.cursor_virtual = true;
             Ok(())
         }
 
@@ -510,10 +563,11 @@ mod windows_impl {
                     "后台模式不支持指针滚动，请改用后台滚动语义路径（background_scroll）".into(),
                 ));
             }
-            self.ensure_foreground()?;
-            // 第二光标口径：不移动真实光标，滚动走 UIA ScrollPattern / 窗口消息（带写后校验）。
-            self.background_scroll(None, x, y, dx, dy)?;
-            Ok(())
+            if !self.real_pointer && self.background_scroll(None, x, y, dx, dy).is_ok() {
+                return Ok(());
+            }
+            let (px, py) = self.px(x, y);
+            self.with_real_pointer(|| input::scroll_at(Point { x: px, y: py }, dx, dy))
         }
 
         fn type_text(&mut self, text: &str) -> CuResult<()> {
@@ -522,26 +576,50 @@ mod windows_impl {
                 self.background_type_verified(None, text)?;
                 return Ok(());
             }
-            self.ensure_foreground()?;
-            // UIA focus 与真正粘贴之间可能被宿主窗口重绘/焦点切换打断；
-            // 只恢复本后端最近一次快照中的焦点元素，不猜新目标、不移动光标。
-            if let Some(index) = self.focused_index {
-                self.focus(index)?;
-            }
-            // 规范 §2.4 / §3.5：整段文本走剪贴板粘贴，粘贴前保存、粘贴后恢复；
-            // 正文不写日志、不进账本。
+            let bound = self.bound_target().ok_or(CuError::NoForegroundWindow)?;
+            let point_px = self
+                .app
+                .as_ref()
+                .and_then(|app| self.computer.state(app))
+                .and_then(|state| {
+                    let idx = self.focused_index.or_else(|| state.focused)?;
+                    state.element(idx).and_then(|e| e.frame)
+                })
+                .map(|f| {
+                    (
+                        (f.origin.x + f.size.width / 2.0).round() as i32,
+                        (f.origin.y + f.size.height / 2.0).round() as i32,
+                    )
+                })
+                .or_else(|| uia::caret_screen_point(bound.pid));
+
             let previous = crate::clipboard::read_text()?;
             crate::clipboard::write_text(text)?;
-            let typed = (|| -> CuResult<()> {
-                input::ensure_idle()?;
+            // 第一层（标准 Edit/RichEdit）：定向 WM_PASTE，不拉前台、不动光标、不发全局按键。
+            if uia::paste_edit_messages(bound.hwnd, point_px, bound.pid) {
+                let _ = crate::clipboard::restore(previous.as_deref());
+                return Ok(());
+            }
+
+            // 第二层（自绘/富文本输入框）：瞬时借用前台发 Ctrl+V，用完归还用户原前台。
+            let prev_fg = uia::foreground().map(|w| w.id);
+            let result = (|| -> CuResult<()> {
+                self.ensure_target_foreground()?;
+                std::thread::sleep(std::time::Duration::from_millis(30));
                 input::press_ctrl_v()?;
-                // 粘贴是异步的：过早恢复剪贴板会让目标应用读到旧内容（实测 90ms 会丢字）。
-                // 留足渲染进程读取剪贴板的时间，再恢复用户原来的内容。
-                std::thread::sleep(std::time::Duration::from_millis(400));
+                // 留足目标窗口读取剪贴板的时间（150ms 前台占用已足够 Win32/Chromium 消费 WM_PASTE），
+                // 随后先归还用户前台，再延迟恢复剪贴板避免过早覆盖目标尚未读取的内容。
+                std::thread::sleep(std::time::Duration::from_millis(150));
                 Ok(())
             })();
+            if let Some(prev) = prev_fg {
+                if uia::foreground().map(|w| w.id) != Some(prev) {
+                    let _ = uia::restore_foreground_window(prev);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
             let restored = crate::clipboard::restore(previous.as_deref());
-            typed?;
+            result?;
             restored?;
             Ok(())
         }
@@ -552,8 +630,7 @@ mod windows_impl {
                 self.background_key_verified(keys)?;
                 return Ok(());
             }
-            // SendInput 打的是真实输入队列，必须确认目标仍是前台，
-            // 否则组合键会落进 Prism 自己或用户正在用的别的窗口。
+            // SendInput 打的是真实输入队列；前台防抢模式下先自动拉起目标窗口再发组合键。
             self.ensure_foreground()?;
             crate::input::press_chord(keys)
         }

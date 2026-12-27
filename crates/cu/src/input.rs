@@ -1,28 +1,26 @@
 //! 真实输入原语（Windows）。
 //!
-//! 红线：
-//! - 只用 `SendInput` 的**相对**移动，禁止 `SetCursorPos` 绝对跳跃；
-//! - 不装任何全局键鼠钩子，不调 `BlockInput` / `ClipCursor`；
-//! - 动作前过空闲门（≥300ms），动作后检测用户是否介入（→ `YIELDED`）；
-//! - pointer 动作结束 120ms 内把光标恢复到动作前位置（误差 ≤1px）。
+//! 设计原则：
+//! - 前台鼠标动作走「瞬时借道」：不检查用户空闲门、不因物理鼠标移动报错，完成后无条件把光标归位；
+//! - 键盘事件统一携带 `PRISM_EXTRA_INFO` 标记，供临时键盘守护识别并放行自身注入事件；
+//! - 全程使用 `SendInput` 相对移动与虚拟键事件，不锁定用户键鼠。
 
 use crate::error::{CuError, CuResult};
 use prism_shared::{MouseButton, Point};
 use std::time::Duration;
 use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetLastInputInfo, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, LASTINPUTINFO,
-    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
-    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT,
-    MOUSE_EVENT_FLAGS,
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
+    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
+    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT, MOUSE_EVENT_FLAGS,
 };
-use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
-use windows::Win32::System::SystemInformation::GetTickCount;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetCursorPos, GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN,
+};
 
-/// pointer 动作前要求的用户空闲时长。
-pub const IDLE_GATE_MS: u32 = 300;
-/// 动作结束到光标归位的上限。
-pub const RESTORE_MS: u64 = 120;
+/// 本引擎通过 SendInput 注入的事件专属标记（"PRIS"），与系统/用户输入区分。
+pub const PRISM_EXTRA_INFO: usize = 0x5052_4953;
 /// 连续 pointer 动作上限，超过必须回模型重规划。
 pub use crate::backend::MAX_POINTER_STREAK;
 
@@ -36,47 +34,17 @@ pub fn cursor_pos() -> Point {
     }
 }
 
-/// 距离上一次真实用户输入过去了多少毫秒；取不到时返回 None（按「未知」处理，不放行）。
-pub fn last_input_age_ms() -> Option<u32> {
-    let mut info = LASTINPUTINFO {
-        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
-        dwTime: 0,
-    };
-    // SAFETY: 结构体已按 cbSize 初始化。
-    let ok = unsafe { GetLastInputInfo(&mut info) };
-    if !ok.as_bool() {
-        return None;
-    }
-    // SAFETY: 纯读数。
-    let now = unsafe { GetTickCount() };
-    Some(now.wrapping_sub(info.dwTime))
-}
-
-/// 空闲门：用户刚动过键鼠就拒绝，绝不和用户抢控制权。
-///
-/// 高轮询率鼠标即使静止也会刷新 `GetLastInputInfo`（1–2px 抖动），
-/// 所以「时间没到」时再看光标是否真的移动过：稳定 ≤2px 视为空闲，
-/// 真的在动才让路。
-pub fn ensure_idle() -> CuResult<()> {
-    let age = last_input_age_ms().ok_or_else(|| CuError::Yielded {
-        reason: "无法读取用户空闲状态，保守放弃".into(),
-    })?;
-    if age >= IDLE_GATE_MS {
-        return Ok(());
-    }
-    let first = cursor_pos();
-    std::thread::sleep(Duration::from_millis(160));
-    let second = cursor_pos();
-    let moved = (second.x - first.x).abs() > 2 || (second.y - first.y).abs() > 2;
-    if moved {
-        return Err(CuError::Yielded {
-            reason: format!("用户正在移动光标，未满 {IDLE_GATE_MS}ms 空闲门"),
-        });
-    }
-    Ok(())
-}
-
 fn send_mouse(flags: MOUSE_EVENT_FLAGS, dx: i32, dy: i32, data: u32) -> CuResult<()> {
+    send_mouse_with_extra(flags, dx, dy, data, PRISM_EXTRA_INFO)
+}
+
+fn send_mouse_with_extra(
+    flags: MOUSE_EVENT_FLAGS,
+    dx: i32,
+    dy: i32,
+    data: u32,
+    extra: usize,
+) -> CuResult<()> {
     let input = INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
@@ -86,7 +54,7 @@ fn send_mouse(flags: MOUSE_EVENT_FLAGS, dx: i32, dy: i32, data: u32) -> CuResult
                 mouseData: data,
                 dwFlags: flags,
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: extra,
             },
         },
     };
@@ -100,63 +68,38 @@ fn send_mouse(flags: MOUSE_EVENT_FLAGS, dx: i32, dy: i32, data: u32) -> CuResult
     Ok(())
 }
 
-/// 相对移动一步。
-fn nudge(dx: i32, dy: i32) -> CuResult<()> {
-    if dx == 0 && dy == 0 {
-        return Ok(());
-    }
-    send_mouse(MOUSEEVENTF_MOVE, dx, dy, 0)
-}
-
-/// 移动真实光标到目标点：分次相对移动 + 实测校正，误差 ≤1px。
-/// 注意：不做任何 idle 判断，调用方必须先过空闲门。
+/// 绝对坐标定位到屏幕点：不受系统指针加速度影响；尽力校准但不因用户同时移动光标而报错中断。
 fn move_unchecked(x: i32, y: i32) -> CuResult<Point> {
+    const MOUSEEVENTF_VIRTUALDESK: MOUSE_EVENT_FLAGS = MOUSE_EVENT_FLAGS(0x4000);
     for _ in 0..4 {
         let current = cursor_pos();
-        let (dx, dy) = (x - current.x, y - current.y);
-        if dx == 0 && dy == 0 {
+        if (current.x - x).abs() <= 1 && (current.y - y).abs() <= 1 {
             return Ok(current);
         }
-        nudge(dx, dy)?;
-        std::thread::sleep(Duration::from_millis(6));
-        let now = cursor_pos();
-        if (now.x - x).abs() <= 1 && (now.y - y).abs() <= 1 {
-            return Ok(now);
-        }
+        let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+        let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+        let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(1);
+        let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(1);
+        let nx = ((f64::from(x - vx) / f64::from((vw - 1).max(1))) * 65535.0).round() as i32;
+        let ny = ((f64::from(y - vy) / f64::from((vh - 1).max(1))) * 65535.0).round() as i32;
+        send_mouse(
+            MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE | MOUSEEVENTF_VIRTUALDESK,
+            nx,
+            ny,
+            0,
+        )?;
+        std::thread::sleep(Duration::from_millis(4));
     }
-    let now = cursor_pos();
-    Err(CuError::Backend(format!(
-        "光标未能移动到 ({x},{y})，实测 ({},{})",
-        now.x, now.y
-    )))
+    Ok(cursor_pos())
 }
 
-/// 带空闲门的移动：命中用户输入即 `YIELDED`。
-pub fn move_to(x: i32, y: i32) -> CuResult<Point> {
-    ensure_idle()?;
-    let landed = move_unchecked(x, y)?;
-    ensure_not_taken_over(landed)?;
-    Ok(landed)
-}
-
-/// 归位：不受空闲门限制（否则用户一介入就永远回不去），但只做一次相对移动。
+/// 归位：只做闭环相对移动，不受任何用户输入状态限制。
 pub fn restore(point: Point) {
     let _ = move_unchecked(point.x, point.y);
 }
 
 pub fn foreground_pulse() -> CuResult<()> {
     send_mouse(MOUSEEVENTF_MOVE, 0, 0, 0)
-}
-
-/// 动作结束后检测用户是否介入：光标相对动作终点移动 >2px 视为接管。
-fn ensure_not_taken_over(expected: Point) -> CuResult<()> {
-    let now = cursor_pos();
-    if (now.x - expected.x).abs() > 2 || (now.y - expected.y).abs() > 2 {
-        return Err(CuError::Yielded {
-            reason: "动作期间检测到用户输入，已交还控制".into(),
-        });
-    }
-    Ok(())
 }
 
 fn button_flags(button: MouseButton) -> (MOUSE_EVENT_FLAGS, MOUSE_EVENT_FLAGS) {
@@ -167,66 +110,72 @@ fn button_flags(button: MouseButton) -> (MOUSE_EVENT_FLAGS, MOUSE_EVENT_FLAGS) {
     }
 }
 
-/// 真实点击：移动到目标 → 按下抬起 → 归位。
-pub fn click_at(target: Point, button: MouseButton, count: u32) -> CuResult<Point> {
+/// 瞬时借道点击：移到目标 → 真实按下抬起 → 立即归还光标（无论成败）。
+pub fn click_at(target: Point, button: MouseButton, count: u32) -> CuResult<()> {
     let before = cursor_pos();
-    ensure_idle()?;
-    move_unchecked(target.x, target.y)?;
-    let (down, up) = button_flags(button);
-    for _ in 0..count.max(1) {
-        send_mouse(down, 0, 0, 0)?;
-        send_mouse(up, 0, 0, 0)?;
-        std::thread::sleep(Duration::from_millis(12));
-    }
-    let after = cursor_pos();
-    ensure_not_taken_over(after)?;
+    let result = (|| -> CuResult<()> {
+        move_unchecked(target.x, target.y)?;
+        let (down, up) = button_flags(button);
+        for _ in 0..count.max(1) {
+            send_mouse(down, 0, 0, 0)?;
+            send_mouse(up, 0, 0, 0)?;
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    })();
     restore(before);
-    Ok(after)
+    result
 }
 
-/// 拖拽：按下 → 相对移动到终点 → 抬起 → 归位。只发一次按下-移动-抬起。
-pub fn drag_between(from: Point, to: Point) -> CuResult<Point> {
+/// 瞬时借道拖拽：按下 → 移动到终点 → 抬起 → 归还光标；中途出错也保证左键抬起并归位。
+pub fn drag_between(from: Point, to: Point) -> CuResult<()> {
     let before = cursor_pos();
-    ensure_idle()?;
-    move_unchecked(from.x, from.y)?;
-    send_mouse(MOUSEEVENTF_LEFTDOWN, 0, 0, 0)?;
-    std::thread::sleep(Duration::from_millis(30));
-    move_unchecked(to.x, to.y)?;
-    send_mouse(MOUSEEVENTF_LEFTUP, 0, 0, 0)?;
-    std::thread::sleep(Duration::from_millis(20));
-    let after = cursor_pos();
-    ensure_not_taken_over(after)?;
+    let mut down_sent = false;
+    let result = (|| -> CuResult<()> {
+        move_unchecked(from.x, from.y)?;
+        send_mouse(MOUSEEVENTF_LEFTDOWN, 0, 0, 0)?;
+        down_sent = true;
+        std::thread::sleep(Duration::from_millis(25));
+        move_unchecked(to.x, to.y)?;
+        send_mouse(MOUSEEVENTF_LEFTUP, 0, 0, 0)?;
+        down_sent = false;
+        std::thread::sleep(Duration::from_millis(15));
+        Ok(())
+    })();
+    if down_sent {
+        let _ = send_mouse(MOUSEEVENTF_LEFTUP, 0, 0, 0);
+    }
     restore(before);
-    Ok(after)
+    result
 }
 
-/// 滚轮：dy 正数向下、dx 正数向右。
-pub fn scroll_at(target: Point, dx: i32, dy: i32) -> CuResult<Point> {
+/// 瞬时借道滚轮：dy 正数向下、dx 正数向右（Windows WHEEL 正数向上，这里做方向翻转），结束归还光标。
+pub fn scroll_at(target: Point, dx: i32, dy: i32) -> CuResult<()> {
     let before = cursor_pos();
-    ensure_idle()?;
-    move_unchecked(target.x, target.y)?;
-    if dy != 0 {
-        send_mouse(MOUSEEVENTF_WHEEL, 0, 0, wheel_data(dy))?;
-    }
-    if dx != 0 {
-        const MOUSEEVENTF_HWHEEL: MOUSE_EVENT_FLAGS = MOUSE_EVENT_FLAGS(0x01000);
-        send_mouse(MOUSEEVENTF_HWHEEL, 0, 0, wheel_data(dx))?;
-    }
-    std::thread::sleep(Duration::from_millis(20));
-    let after = cursor_pos();
-    ensure_not_taken_over(after)?;
+    let result = (|| -> CuResult<()> {
+        move_unchecked(target.x, target.y)?;
+        if dy != 0 {
+            send_mouse(MOUSEEVENTF_WHEEL, 0, 0, wheel_data(-dy))?;
+        }
+        if dx != 0 {
+            const MOUSEEVENTF_HWHEEL: MOUSE_EVENT_FLAGS = MOUSE_EVENT_FLAGS(0x01000);
+            send_mouse(MOUSEEVENTF_HWHEEL, 0, 0, wheel_data(-dx))?;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+        Ok(())
+    })();
     restore(before);
-    Ok(after)
+    result
 }
 
-/// 一格滚轮 = 120；这里把「逻辑像素」折算成滚轮格数（每 120px 一格，最少一格）。
+/// 一格滚轮 = 120；把像素增量折算成滚轮格数（最少一格）。
 fn wheel_data(delta: i32) -> u32 {
     let steps = (delta.abs().max(1) / 120).max(1);
     let signed = steps * 120 * delta.signum();
     signed as u32
 }
 
-/// 发一次 Ctrl+V（用于整段文本粘贴）。键盘事件同样走 SendInput，不装钩子。
+/// 发一次 Ctrl+V（用于整段文本粘贴）。
 pub fn press_ctrl_v() -> CuResult<()> {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         VIRTUAL_KEY, VK_CONTROL, VK_V, KEYBDINPUT, KEYEVENTF_KEYUP,
@@ -240,7 +189,7 @@ pub fn press_ctrl_v() -> CuResult<()> {
                     wScan: 0,
                     dwFlags: if up { KEYEVENTF_KEYUP } else { Default::default() },
                     time: 0,
-                    dwExtraInfo: 0,
+                    dwExtraInfo: PRISM_EXTRA_INFO,
                 },
             },
         }
@@ -391,7 +340,7 @@ pub(crate) fn chord_inputs(
                     wScan: 0,
                     dwFlags: if up { KEYEVENTF_KEYUP } else { Default::default() },
                     time: 0,
-                    dwExtraInfo: 0,
+                    dwExtraInfo: PRISM_EXTRA_INFO,
                 },
             },
         }

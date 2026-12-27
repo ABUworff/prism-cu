@@ -11,7 +11,8 @@ use prism_cu::backend::{CuBackend, LightState, Snapshot};
 use prism_cu::mcp::build_server;
 use prism_cu::{CuError, MemoryBackend, Session};
 use prism_mcp::McpServer;
-use prism_shared::{MouseButton, Point};
+use prism_cu::ModeHint;
+use prism_shared::{Action, MouseButton, Point, Target};
 use serde_json::{json, Value};
 
 struct SharedMem {
@@ -139,6 +140,7 @@ impl CuBackend for SharedMem {
 
 struct NoisyMouseBackend {
     inner: Arc<Mutex<MemoryBackend>>,
+    guard: bool,
 }
 
 impl CuBackend for NoisyMouseBackend {
@@ -154,12 +156,28 @@ impl CuBackend for NoisyMouseBackend {
     fn light_check(&mut self) -> Result<LightState, CuError> { self.inner.lock().unwrap().light_check() }
     fn target_foreground(&self) -> bool { true }
     fn poll_user_input(&mut self) -> bool { true }
+    fn foreground_guard_enabled(&self) -> bool { self.guard }
+}
+
+#[test]
+fn foreground_steps_with_guard_ignore_physical_mouse_movement() {
+    let mem = Arc::new(Mutex::new(MemoryBackend::new()));
+    let backend = NoisyMouseBackend { inner: Arc::clone(&mem), guard: true };
+    let mut session = Session::new(Box::new(backend)).with_timing(200, 5);
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(session.step(prism_shared::Action::Observe)).expect("observe");
+    for i in 0..5u32 {
+        rt.block_on(session.run_action(
+            Action::Click { target: Target::Point { x: 120 + i as i32, y: 140 }, button: MouseButton::Left },
+            prism_cu::StepOptions { mode: ModeHint::Pointer, ..Default::default() },
+        )).expect("前台 pointer 步骤不应因用户物理鼠标移动而中断让路");
+    }
 }
 
 #[test]
 fn background_steps_ignore_physical_mouse_movement() {
     let mem = Arc::new(Mutex::new(MemoryBackend::new()));
-    let server = build_server(Session::new(Box::new(NoisyMouseBackend { inner: Arc::clone(&mem) })).with_timing(200, 5));
+    let server = build_server(Session::new(Box::new(NoisyMouseBackend { inner: Arc::clone(&mem), guard: false })).with_timing(200, 5));
     let t0 = std::time::Instant::now();
     let out = call_ok(
         &server,

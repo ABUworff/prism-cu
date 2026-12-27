@@ -367,10 +367,16 @@ pub fn activate(hwnd_id: u64) -> crate::CuResult<()> {
         let _ = ShowWindowAsync(hwnd, SW_RESTORE);
     }
     for attempt in 0..10 {
+        if force_foreground_window(hwnd_id) {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            if foreground().map(|w| w.id) == Some(hwnd_id) {
+                return Ok(());
+            }
+        }
         unsafe {
             let _ = SetForegroundWindow(hwnd);
         }
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::thread::sleep(std::time::Duration::from_millis(40));
         let current = foreground().ok_or(crate::CuError::NoForegroundWindow)?;
         if current.id == hwnd_id {
             return Ok(());
@@ -865,29 +871,39 @@ pub fn click_messages_at_root(
 ///
 /// 相比裸 `SetForegroundWindow` 不受 Windows 前台锁拦截；相比 Alt 脉冲不发任何按键输入。
 pub fn restore_foreground_window(prev_fg_id: u64) -> bool {
+    force_foreground_window(prev_fg_id)
+}
+
+/// 同时附着「当前前台线程」与「目标窗口线程」输入队列后切换前台，绕过前台锁且不发送 Alt/鼠标脉冲。
+pub fn force_foreground_window(target_id: u64) -> bool {
     use windows::Win32::System::Threading::GetCurrentThreadId;
     #[link(name = "user32")]
     extern "system" {
         fn AttachThreadInput(idAttach: u32, idAttachTo: u32, fAttach: i32) -> i32;
     }
     unsafe {
-        let prev = hwnd_from_id(prev_fg_id).unwrap_or_default();
-        if prev.is_invalid() {
+        let Some(target) = hwnd_from_id(target_id) else {
             return false;
-        }
+        };
         let now = GetForegroundWindow();
-        if now == prev {
+        if now == target {
             return true;
         }
         let my_tid = GetCurrentThreadId();
         let mut dummy = 0u32;
         let fg_tid = GetWindowThreadProcessId(now, Some(&mut dummy));
-        let attached = fg_tid != 0
-            && fg_tid != my_tid
-            && AttachThreadInput(my_tid, fg_tid, 1) != 0;
-        let ok = SetForegroundWindow(prev).as_bool();
-        if attached {
-            let _ = AttachThreadInput(my_tid, fg_tid, 0);
+        let target_tid = GetWindowThreadProcessId(target, Some(&mut dummy));
+        let mut attached: Vec<u32> = Vec::new();
+        for tid in [fg_tid, target_tid] {
+            if tid != 0 && tid != my_tid && !attached.contains(&tid) {
+                if AttachThreadInput(my_tid, tid, 1) != 0 {
+                    attached.push(tid);
+                }
+            }
+        }
+        let ok = SetForegroundWindow(target).as_bool();
+        for tid in attached {
+            let _ = AttachThreadInput(my_tid, tid, 0);
         }
         ok
     }
@@ -1040,6 +1056,125 @@ pub fn set_edit_text_messages(
             let needle = norm(&body);
             if needle.is_empty() || norm(&actual).contains(&needle) {
                 return true;
+            }
+        }
+    }
+    false
+}
+
+fn read_hwnd_text(hwnd: HWND) -> Option<String> {
+    use windows::Win32::UI::WindowsAndMessaging::{SendMessageTimeoutW, SMTO_ABORTIFHUNG};
+    unsafe {
+        let mut len_res = 0usize;
+        let len_sent = SendMessageTimeoutW(
+            hwnd,
+            0x000E, // WM_GETTEXTLENGTH
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            300,
+            Some(&mut len_res),
+        );
+        if len_sent.0 == 0 || len_res > 262144 {
+            return None;
+        }
+        let mut buf = vec![0u16; len_res + 2];
+        let mut got = 0usize;
+        let get_sent = SendMessageTimeoutW(
+            hwnd,
+            0x000D, // WM_GETTEXT
+            WPARAM(buf.len()),
+            LPARAM(buf.as_mut_ptr() as isize),
+            SMTO_ABORTIFHUNG,
+            300,
+            Some(&mut got),
+        );
+        if get_sent.0 == 0 {
+            return None;
+        }
+        let end = usize::try_from(got).unwrap_or(0).min(buf.len());
+        Some(String::from_utf16_lossy(&buf[..end]))
+    }
+}
+
+/// 向目标窗口的 Edit 控件定向投递 `WM_PASTE`（读取当前剪贴板插入光标处），随后读回校验内容变化。
+///
+/// 与 `WM_SETTEXT` 的区别：尊重现有光标与选区，追加/替换语义与真实 Ctrl+V 一致，但不激活窗口、
+/// 不需要键盘焦点、不发送按键。多个输入框且无点位锚定时拒绝盲贴，交由前台键盘通道处理。
+pub fn paste_edit_messages(
+    root_id: u64,
+    point_px: Option<(i32, i32)>,
+    expected_pid: u32,
+) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumChildWindows, GetWindowLongW, SendMessageTimeoutW, SMTO_ABORTIFHUNG, GWL_STYLE,
+    };
+    const WM_PASTE_MSG: u32 = 0x0302;
+    const ES_READONLY_STYLE: u32 = 0x0800;
+
+    let mut candidates: Vec<u64> = Vec::new();
+    if let Some((x, y)) = point_px {
+        if let Some(id) = child_at_point_in(root_id, x, y) {
+            candidates.push(id);
+        }
+    }
+    candidates.push(root_id);
+    let mut enumerated = Vec::new();
+    if let Some(root) = hwnd_from_id(root_id) {
+        unsafe {
+            let _ = EnumChildWindows(
+                Some(root),
+                Some(enum_collect_edit_children),
+                LPARAM(&mut enumerated as *mut Vec<u64> as isize),
+            );
+        }
+    }
+    if point_px.is_none() && enumerated.len() > 1 {
+        return false;
+    }
+    for id in enumerated {
+        if !candidates.contains(&id) {
+            candidates.push(id);
+        }
+    }
+
+    for id in candidates {
+        let Some(hwnd) = hwnd_from_id(id) else {
+            continue;
+        };
+        unsafe {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid != expected_pid || !edit_class_matches(hwnd) {
+                continue;
+            }
+            let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+            if style & ES_READONLY_STYLE != 0 {
+                continue;
+            }
+            let Some(before) = read_hwnd_text(hwnd) else {
+                continue;
+            };
+            let mut result = 0usize;
+            let sent = SendMessageTimeoutW(
+                hwnd,
+                WM_PASTE_MSG,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG,
+                400,
+                Some(&mut result),
+            );
+            if sent.0 == 0 {
+                continue;
+            }
+            for _ in 0..15 {
+                if let Some(after) = read_hwnd_text(hwnd) {
+                    if after != before {
+                        return true;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
             }
         }
     }
