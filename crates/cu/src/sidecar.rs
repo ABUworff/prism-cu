@@ -1,8 +1,9 @@
 //! 原生进程的可选实验性 sidecar 输入通道（默认关闭）。
 //!
-//! 启用需同时满足两个条件：
-//! 1. 运行时开关 `PRISM_CU_SIDECAR=1`；
-//! 2. 目标进程是本进程通过 [`launch`] 亲手 spawn 的子进程（不接受任意既有 PID 注入）。
+//! 两条独立开关（默认均关闭，互不依赖）：
+//! 1. `PRISM_CU_SIDECAR=1`：目标进程是本进程通过 [`launch`] 亲手 spawn 的子进程。
+//! 2. `PRISM_CU_PARALLEL=1`：多原生目标并发通道，额外允许 [`attach_existing`] 显式接管
+//!    已经在运行的非黑名单原生进程；接管会话释放时只停用虚拟输入，绝不杀目标进程。
 //!
 //! 会话释放或关闭开关时只把共享内存 `enabled` 置 0 立即透传，不强卸已挂钩的 DLL。
 
@@ -19,6 +20,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 pub const SWITCH_ENV: &str = "PRISM_CU_SIDECAR";
+pub const PARALLEL_SWITCH_ENV: &str = "PRISM_CU_PARALLEL";
 pub const DLL_ENV: &str = "PRISM_CU_SIDECAR_DLL";
 
 const WM_NULL: u32 = 0x0000;
@@ -28,6 +30,9 @@ const MEM_COMMIT_RESERVE: u32 = 0x3000;
 const MEM_RELEASE: u32 = 0x8000;
 const PAGE_READWRITE: u32 = 0x04;
 const FILE_MAP_ALL_ACCESS: u32 = 0xF001F;
+const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+const ERROR_ALREADY_EXISTS: i32 = 183;
+const STILL_ACTIVE: u32 = 259;
 const INVALID_HANDLE: *mut c_void = -1isize as *mut c_void;
 
 #[repr(C)]
@@ -92,6 +97,13 @@ unsafe extern "system" {
         bytes: usize,
     ) -> *mut c_void;
     fn UnmapViewOfFile(addr: *const c_void) -> i32;
+    fn GetExitCodeProcess(h: *mut c_void, code: *mut u32) -> i32;
+    fn QueryFullProcessImageNameW(
+        h: *mut c_void,
+        flags: u32,
+        buf: *mut u16,
+        size: *mut u32,
+    ) -> i32;
 }
 
 #[link(name = "user32")]
@@ -99,6 +111,7 @@ unsafe extern "system" {
     fn PostMessageW(hwnd: *mut c_void, msg: u32, wp: usize, lp: isize) -> i32;
     fn EnumWindows(cb: unsafe extern "system" fn(*mut c_void, isize) -> i32, lp: isize) -> i32;
     fn GetWindowThreadProcessId(hwnd: *mut c_void, pid: *mut u32) -> u32;
+    fn IsWindow(hwnd: *mut c_void) -> i32;
     fn IsWindowVisible(hwnd: *mut c_void) -> i32;
     fn GetWindow(hwnd: *mut c_void, rel: u32) -> *mut c_void;
     fn GetWindowRect(hwnd: *mut c_void, rect: *mut WinRect) -> i32;
@@ -124,9 +137,56 @@ fn flag_on(v: Option<&str>) -> bool {
     matches!(v.map(str::trim), Some("1") | Some("true") | Some("on"))
 }
 
-/// 运行时总开关：默认关闭，每次读取环境变量便于现场开关。
+/// 运行时子进程 sidecar 开关：默认关闭，每次读取环境变量便于现场开关。
 pub fn switch_enabled() -> bool {
     flag_on(std::env::var(SWITCH_ENV).ok().as_deref())
+}
+
+/// 原生多目标并发与既有进程接管开关：默认关闭，独立于 [`SWITCH_ENV`]。
+pub fn parallel_switch_enabled() -> bool {
+    flag_on(std::env::var(PARALLEL_SWITCH_ENV).ok().as_deref())
+}
+
+/// NativeDesktop 是否可路由到已注入的 sidecar 会话（两个开关任一开即可，均默认关）。
+pub fn routing_enabled() -> bool {
+    switch_enabled() || parallel_switch_enabled()
+}
+
+fn process_exe_path(pid: u32) -> Result<PathBuf, String> {
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return Err(format!("无法打开目标进程 {pid} 查询镜像路径"));
+        }
+        let _ph = OwnedHandle(h);
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        if QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) == 0 || len == 0 {
+            return Err(format!("读取目标进程 {pid} 可执行文件路径失败"));
+        }
+        Ok(PathBuf::from(String::from_utf16_lossy(
+            &buf[..(len as usize).min(buf.len())],
+        )))
+    }
+}
+
+unsafe fn process_alive(h: *mut c_void) -> bool {
+    let mut code = 0u32;
+    GetExitCodeProcess(h, &mut code) != 0 && code == STILL_ACTIVE
+}
+
+fn open_process_for_inject(pid: u32) -> Result<*mut c_void, String> {
+    unsafe {
+        let h = OpenProcess(0x0002 | 0x0008 | 0x0010 | 0x0020 | 0x0400, 0, pid);
+        if h.is_null() {
+            return Err(format!("OpenProcess 失败：{}", std::io::Error::last_os_error()));
+        }
+        if !process_alive(h) {
+            CloseHandle(h);
+            return Err(format!("目标进程 {pid} 已退出"));
+        }
+        Ok(h)
+    }
 }
 
 fn blacklisted_exe(path: &Path) -> bool {
@@ -170,6 +230,10 @@ fn blacklisted_exe(path: &Path) -> bool {
         "prism-mcp-server",
         "cu-server",
         "cu-probe",
+        "cmd",
+        "powershell",
+        "pwsh",
+        "windowsterminal",
     ];
     DENY.iter().any(|bad| stem == *bad)
 }
@@ -202,7 +266,19 @@ fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// 查询本进程此前通过 `launch` 拉起且仍存活的 sidecar 会话；绝不触发注入。
+fn pid_process_alive(pid: u32) -> bool {
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return false;
+        }
+        let alive = process_alive(h);
+        CloseHandle(h);
+        alive
+    }
+}
+
+/// 查询本进程此前登记且目标仍存活的 sidecar 会话；绝不触发注入。
 pub fn session_for_pid(pid: u32) -> Option<Arc<SidecarSession>> {
     let found = {
         let mut map = lock_unpoisoned(registry());
@@ -212,7 +288,7 @@ pub fn session_for_pid(pid: u32) -> Option<Arc<SidecarSession>> {
         }
         upgraded
     }?;
-    if found.pid() == pid && found.is_ready() {
+    if found.pid() == pid && pid_process_alive(found.pid()) && found.is_ready() {
         Some(found)
     } else {
         None
@@ -364,11 +440,12 @@ fn inject_library(pid: u32, dll_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// 一个由本进程 spawn 并完成 sidecar 注入的子进程会话。
+/// 一个已完成 sidecar 注入的进程会话（自持子进程或显式接管的外部进程）。
 ///
-/// Drop 只关闭虚拟输入透传并释放映射，不强卸 DLL、不强杀子进程。
+/// Drop 只关闭虚拟输入透传并释放映射，不强卸 DLL、不强杀目标进程。
 pub struct SidecarSession {
-    child: Mutex<Child>,
+    child: Mutex<Option<Child>>,
+    owns_child: bool,
     pid: u32,
     map_handle: usize,
     view_addr: usize,
@@ -571,6 +648,10 @@ impl SidecarSession {
 
     pub fn close_gracefully(&self, timeout: Duration) -> bool {
         self.set_enabled(false);
+        if !self.owns_child {
+            // 外部既有进程不归本宿主所有：这里只停用虚拟输入，绝不发送 WM_CLOSE。
+            return true;
+        }
         if let Some(root) = self.active_root(None) {
             unsafe {
                 PostMessageW(root as *mut c_void, WM_CLOSE, 0, 0);
@@ -578,8 +659,11 @@ impl SidecarSession {
         }
         let deadline = Instant::now() + timeout;
         let mut guard = lock_unpoisoned(&self.child);
+        let Some(child) = guard.as_mut() else {
+            return false;
+        };
         loop {
-            match guard.try_wait() {
+            match child.try_wait() {
                 Ok(Some(_)) => return true,
                 Ok(None) if Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(50));
@@ -720,7 +804,8 @@ pub fn launch_with_dll(command: &mut Command, dll_path: &Path) -> Result<Arc<Sid
         (*s).enabled.store(1, Ordering::Release);
 
         let session = Arc::new(SidecarSession {
-            child: Mutex::new(child),
+            child: Mutex::new(Some(child)),
+            owns_child: true,
             pid,
             map_handle: map_h as usize,
             view_addr: view as usize,
@@ -728,6 +813,154 @@ pub fn launch_with_dll(command: &mut Command, dll_path: &Path) -> Result<Arc<Sid
             cmd_lock: Mutex::new(()),
         });
         std::mem::forget(map_guard);
+        lock_unpoisoned(registry()).insert(pid, Arc::downgrade(&session));
+        Ok(session)
+    }
+}
+
+/// 显式接管一个已经在运行的原生进程；要求独立开关 `PRISM_CU_PARALLEL=1`。
+///
+/// 安全边界：黑名单（浏览器/系统/外壳/自身）拦截、拒绝本进程与提权目标、校验窗口归属；
+/// 目标进程不属于本会话所有，注入失败、会话释放或热关闭都只停用虚拟输入，绝不杀目标或发 WM_CLOSE。
+pub fn attach_existing(pid: u32, hwnd: Option<u64>) -> Result<Arc<SidecarSession>, String> {
+    let dll = default_dll_path().ok_or("无法解析 prism_vinput.dll 路径")?;
+    attach_existing_with_dll(pid, hwnd, &dll)
+}
+
+/// 指定 DLL 路径接管既有进程；同样要求 `PRISM_CU_PARALLEL=1`。
+pub fn attach_existing_with_dll(
+    pid: u32,
+    hwnd: Option<u64>,
+    dll_path: &Path,
+) -> Result<Arc<SidecarSession>, String> {
+    if !parallel_switch_enabled() {
+        return Err(format!("并行实验开关未开启（需设置 {PARALLEL_SWITCH_ENV}=1）"));
+    }
+    if pid == 0 || pid == std::process::id() {
+        return Err("拒绝向当前进程自身注入 sidecar".into());
+    }
+    let exe = process_exe_path(pid)?;
+    if blacklisted_exe(&exe) {
+        return Err(format!(
+            "目标程序在 sidecar 黑名单内：{}",
+            exe.display()
+        ));
+    }
+    crate::safety::deny_if_elevated(pid, "")
+        .map_err(|e| format!("目标进程为提权或不可信完整性级别，拒绝接管：{e}"))?;
+
+    let root = match hwnd {
+        Some(id) => {
+            let raw = id as usize as *mut c_void;
+            unsafe {
+                if IsWindow(raw) == 0 || IsWindowVisible(raw) == 0 {
+                    return Err(format!("指定窗口 hwnd={id:#x} 不存在或不可见"));
+                }
+                let mut wp = 0u32;
+                GetWindowThreadProcessId(raw, &mut wp);
+                if wp != pid {
+                    return Err(format!("指定窗口 hwnd={id:#x} 不属于进程 {pid}"));
+                }
+            }
+            raw as usize
+        }
+        None => find_root_hwnd(pid, Duration::from_secs(5))
+            .map(|h| h as usize)
+            .ok_or_else(|| format!("进程 {pid} 在限定时间内没有可见顶层窗口"))?,
+    };
+
+    if let Some(existing) = session_for_pid(pid) {
+        return Ok(existing);
+    }
+
+    let dll_canon = dll_path
+        .canonicalize()
+        .map_err(|e| format!("sidecar DLL 不存在（{}）：{e}", dll_path.display()))?;
+    if dll_canon.extension().and_then(|s| s.to_str()) != Some("dll") {
+        return Err("sidecar 目标文件必须是 .dll".into());
+    }
+
+    unsafe {
+        let proc_h = open_process_for_inject(pid)?;
+        let _proc_guard = OwnedHandle(proc_h);
+        if !pid_process_alive(pid) {
+            return Err(format!("目标进程 {pid} 已退出"));
+        }
+
+        let shm_name = format!("Local\\PrismVInput_{pid}");
+        let shm_name_w = wide(&shm_name);
+        let map_h = CreateFileMappingW(
+            INVALID_HANDLE,
+            std::ptr::null_mut(),
+            PAGE_READWRITE,
+            0,
+            std::mem::size_of::<SharedState>() as u32,
+            shm_name_w.as_ptr(),
+        );
+        if map_h.is_null() {
+            return Err(format!("CreateFileMappingW 失败：{}", std::io::Error::last_os_error()));
+        }
+        if std::io::Error::last_os_error().raw_os_error() == Some(ERROR_ALREADY_EXISTS) {
+            CloseHandle(map_h);
+            return Err(format!(
+                "进程 {pid} 的 sidecar 共享内存已存在（可能被其他宿主占用）"
+            ));
+        }
+        let view = MapViewOfFile(
+            map_h,
+            FILE_MAP_ALL_ACCESS,
+            0,
+            0,
+            std::mem::size_of::<SharedState>(),
+        );
+        if view.is_null() {
+            CloseHandle(map_h);
+            return Err("MapViewOfFile 失败".into());
+        }
+        let s = view as *mut SharedState;
+        std::ptr::write_bytes(s, 0, 1);
+        (*s).magic.store(SHM_MAGIC, Ordering::Release);
+        (*s).abi_version.store(ABI_VERSION, Ordering::Release);
+        (*s).enabled.store(0, Ordering::Release);
+        (*s).root_hwnd.store(root, Ordering::Relaxed);
+
+        let cleanup = || {
+            (*s).enabled.store(0, Ordering::Release);
+            UnmapViewOfFile(view);
+            CloseHandle(map_h);
+        };
+
+        if let Err(e) = inject_library(pid, &dll_canon) {
+            cleanup();
+            return Err(e);
+        }
+
+        let init_deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < init_deadline {
+            if (*s).init_stage.load(Ordering::Acquire) >= 2 {
+                break;
+            }
+            if !process_alive(proc_h) {
+                cleanup();
+                return Err("目标进程在 sidecar 初始化期间退出".into());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if (*s).init_stage.load(Ordering::Acquire) < 2 {
+            cleanup();
+            return Err("既有目标进程 sidecar 挂钩初始化超时".into());
+        }
+        (*s).enabled.store(1, Ordering::Release);
+
+        let session = Arc::new(SidecarSession {
+            child: Mutex::new(None),
+            owns_child: false,
+            pid,
+            map_handle: map_h as usize,
+            view_addr: view as usize,
+            root_hwnd: root,
+            cmd_lock: Mutex::new(()),
+        });
         lock_unpoisoned(registry()).insert(pid, Arc::downgrade(&session));
         Ok(session)
     }
@@ -776,6 +1009,33 @@ mod tests {
             assert!(c.encode_utf16().count() <= 200);
             assert!(c.encode_utf16().count() <= TEXT_CAP - 1);
         }
+    }
+
+    #[test]
+    fn parallel_and_sidecar_switches_are_independent() {
+        let old_s = std::env::var(SWITCH_ENV).ok();
+        let old_p = std::env::var(PARALLEL_SWITCH_ENV).ok();
+        let restore = || {
+            match &old_s {
+                Some(v) => std::env::set_var(SWITCH_ENV, v),
+                None => std::env::remove_var(SWITCH_ENV),
+            }
+            match &old_p {
+                Some(v) => std::env::set_var(PARALLEL_SWITCH_ENV, v),
+                None => std::env::remove_var(PARALLEL_SWITCH_ENV),
+            }
+        };
+        std::env::remove_var(SWITCH_ENV);
+        std::env::remove_var(PARALLEL_SWITCH_ENV);
+        assert!(!switch_enabled() && !parallel_switch_enabled() && !routing_enabled());
+        std::env::set_var(PARALLEL_SWITCH_ENV, "1");
+        assert!(!switch_enabled() && parallel_switch_enabled() && routing_enabled());
+        std::env::set_var(PARALLEL_SWITCH_ENV, "0");
+        std::env::set_var(SWITCH_ENV, "1");
+        assert!(switch_enabled() && !parallel_switch_enabled() && routing_enabled());
+        std::env::set_var(PARALLEL_SWITCH_ENV, "1");
+        assert!(switch_enabled() && parallel_switch_enabled() && routing_enabled());
+        restore();
     }
 
     #[test]

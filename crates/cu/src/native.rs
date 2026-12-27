@@ -204,7 +204,7 @@ mod windows_impl {
             // 绑定即刷新“用户输入”基线，避免刚 attach 就被旧光标位置误判为用户接管。
             self.last_seen_cursor = input::cursor_pos();
             // 无论 background 取值如何，绑定本身绝不拉起或激活目标窗口，保持用户当前前台与焦点不变。
-            self.sidecar = if background && crate::sidecar::switch_enabled() {
+            self.sidecar = if background && crate::sidecar::routing_enabled() {
                 crate::sidecar::session_for_pid(pid)
             } else {
                 None
@@ -218,7 +218,7 @@ mod windows_impl {
 
         /// 实验性 sidecar 路由：仅在后台模式、开关开启且目标由本进程 launch 托管时启用。
         fn active_sidecar(&self) -> Option<std::sync::Arc<crate::sidecar::SidecarSession>> {
-            if !self.background || !crate::sidecar::switch_enabled() {
+            if !self.background || !crate::sidecar::routing_enabled() {
                 return None;
             }
             let bound = self.bound_target()?;
@@ -1264,6 +1264,10 @@ mod windows_impl {
             count: u32,
             prefer_uia: bool,
         ) -> CuResult<&'static str> {
+            // sidecar 激活时按点位走虚拟光标点击，不依赖 UIA Invoke（避免抢前台）。
+            if self.active_sidecar().is_some() {
+                return self.background_point_click(x, y, button, count);
+            }
             let app = self.app.clone().ok_or(CuError::NoForegroundWindow)?;
             let raw_button = button;
             let element = self.computer.state(&app).and_then(|state| state.element(index));

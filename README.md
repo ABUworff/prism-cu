@@ -243,6 +243,8 @@ node tools/e2e-mcp-selftest.mjs
 
 开启且已注入会话绑定到后台 `attach` 后，`background_point_click` / `background_type` / `background_key` 优先返回 `"sidecar"` 通道，失败或会话禁用时自动回落原后台路径；关闭开关或释放会话只把共享内存 `enabled` 置 0 透传，不强行卸载 DLL。屏外端到端测试：`cargo build -p prism-vinput` 后，设 `PRISM_CU_DESKTOP_TESTS=1` 与 `PRISM_CU_SIDECAR_TEST_EXE` 运行 `cargo test -p prism-cu --features native --test sidecar_switch`。
 
+另有独立的并发实验开关 `PRISM_CU_PARALLEL=1`（默认关闭，不要求同时打开 `PRISM_CU_SIDECAR`）：开启后允许调用 `sidecar::attach_existing(pid, hwnd)` 显式接管**已经在运行的非黑名单原生进程**（接管时通过远程 `LoadLibraryW` 注入同一 DLL，共享内存名按进程 PID 约定），支持多个原生进程各自绑定独立的 `NativeDesktop(background=true)` 并发执行后台点击/打字/组合键；元素序号 `background_click` 在会话激活时也走虚拟光标点位点击。黑名单除浏览器与系统进程外同样拦截命令行外壳；提权目标、本进程自身拒绝注入。接管会话释放或 `close_gracefully` 只把 `enabled` 置 0 透传，**不会终止目标进程或向其发送 `WM_CLOSE`**。对应端到端测试：`--test parallel_switch`。
+
 ## 目录结构
 
 - `crates/cu`：会话引擎、UIA 与原生截图/输入后端、零焦点路由、键盘守护、安全护栏与 18 个工具注册。

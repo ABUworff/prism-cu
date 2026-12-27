@@ -584,10 +584,16 @@ unsafe fn execute_agent_cmd(fallback_hwnd: HWND) -> i32 {
 
 fn init_worker() {
     unsafe {
-        let Ok(val) = std::env::var("PRISM_VINPUT_SHM") else { return; };
-        if val.is_empty() {
-            return;
-        }
+        // launch 子进程通过环境变量传入随机名；接管已在运行的外部进程时按 PID 约定名打开。
+        let val = match std::env::var("PRISM_VINPUT_SHM").ok().filter(|v| !v.is_empty()) {
+            Some(v) => v,
+            None => {
+                extern "system" {
+                    fn GetCurrentProcessId() -> u32;
+                }
+                format!("Local\\PrismVInput_{}", GetCurrentProcessId())
+            }
+        };
         let name: Vec<u16> = val.encode_utf16().chain(std::iter::once(0)).collect();
         let Ok(hmap) = OpenFileMappingW(FILE_MAP_READ.0 | FILE_MAP_WRITE.0, false, PCWSTR(name.as_ptr())) else {
             return;
