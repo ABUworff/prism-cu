@@ -59,6 +59,8 @@ mod windows_impl {
         last_seen_cursor: Point,
         /// 显式 pointer 通道是否要求真实鼠标 SendInput（瞬时借道并归位）。
         real_pointer: bool,
+        /// 最近一次成功点击目标的 DIP 坐标，供随后打字优先定向到刚点击的输入框。
+        last_click_px: Option<(i32, i32)>,
     }
 
     impl NativeDesktop {
@@ -83,6 +85,7 @@ mod windows_impl {
                 cursor_virtual: false,
                 last_seen_cursor: input::cursor_pos(),
                 real_pointer: false,
+                last_click_px: None,
             })
         }
 
@@ -194,6 +197,7 @@ mod windows_impl {
             self.last_geometry = uia::geometry(bound.hwnd);
             self.last_dpi = scale;
             self.last_nodes.clear();
+            self.last_click_px = None;
             // 绑定即刷新“用户输入”基线，避免刚 attach 就被旧光标位置误判为用户接管。
             self.last_seen_cursor = input::cursor_pos();
             if !background {
@@ -228,6 +232,124 @@ mod windows_impl {
             })?;
             self.last_seen_cursor = input::cursor_pos();
             inner.unwrap_or_else(|| Err(CuError::BackendUnavailable("前台借道未执行".into())))
+        }
+
+        /// 零焦点抢占点位点击：全程不改变用户前台窗口、不转移键盘焦点到目标控件。
+        /// 优先级：标准按钮 BM_CLICK → 原生编辑框 EM_SETSEL 定位插入符 →
+        /// 未遮挡点位临时 WS_EX_NOACTIVATE 真鼠标点击（连自绘控件内部 SetFocus 也能抑制）→
+        /// 被遮挡时消息投递并恢复借道前的前台与焦点子控件。
+        fn zero_focus_point_click(
+            &mut self,
+            x: i32,
+            y: i32,
+            button: MouseButton,
+            count: u32,
+        ) -> CuResult<&'static str> {
+            let bound = self.bound_target().ok_or(CuError::NoForegroundWindow)?;
+            if uia::is_minimized(bound.hwnd) {
+                return Err(CuError::BackgroundUnsupported(
+                    "目标最小化，免焦点点击需要目标窗口可见".into(),
+                ));
+            }
+            let (px, py) = self.px(x, y);
+            let prev_fg = uia::foreground().map(|w| w.id);
+            let prev_focus = uia::foreground_focus_hwnd_id();
+            // 系统前台锁贯穿整个免焦点点击：BM_CLICK 与自绘控件内部调 SetFocus 也不会拽走用户前台。
+            let _fg_lock = uia::ForegroundLockScope::acquire();
+
+            if button == MouseButton::Left
+                && count == 1
+                && uia::click_button_at(bound.hwnd, px, py)
+            {
+                self.cursor = Point { x, y };
+                self.cursor_virtual = true;
+                self.last_click_px = Some((x, y));
+                return Ok("button-message");
+            }
+
+            if button == MouseButton::Left && count == 1 {
+                if let Some(edit_id) = uia::edit_hwnd_at_point(bound.hwnd, px, py) {
+                    if uia::set_edit_caret_at_px(edit_id, px, py) {
+                        self.cursor = Point { x, y };
+                        self.cursor_virtual = true;
+                        self.last_click_px = Some((x, y));
+                        return Ok("em-setsel");
+                    }
+                }
+            }
+
+            if uia::point_belongs_to_root(bound.hwnd, px, py, bound.pid) {
+                let click_res = {
+                    let _scope = uia::NoActivateScope::new(bound.hwnd);
+                    input::click_at(Point { x: px, y: py }, button, count)
+                };
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                // 双保险：任何意外导致前台或焦点偏移，立刻恢复借道前的位置。
+                if let Some(prev) = prev_fg {
+                    if uia::foreground().map(|w| w.id) != Some(prev) {
+                        let _ = uia::restore_foreground_window(prev);
+                    }
+                }
+                if let Some(pf) = prev_focus {
+                    if uia::foreground_focus_hwnd_id() != Some(pf) {
+                        let _ = uia::focus_hwnd_by_id(pf);
+                    }
+                }
+                click_res?;
+                self.cursor = Point { x, y };
+                self.cursor_virtual = true;
+                self.last_click_px = Some((x, y));
+                self.last_seen_cursor = input::cursor_pos();
+                return Ok("noactivate-pointer");
+            }
+
+            let posted = {
+                let _scope = uia::NoActivateScope::new(bound.hwnd);
+                uia::click_messages_at_root(bound.hwnd, px, py, bound.pid, button, count)
+            };
+            if posted {
+                // 短轮询等待异步消息处理完毕；一旦发现前台/焦点偏移立刻纠正，不等固定长延时。
+                for attempt in 0..12 {
+                    std::thread::sleep(std::time::Duration::from_millis(3));
+                    let fg_ok = prev_fg
+                        .map(|prev| uia::foreground().map(|w| w.id) == Some(prev))
+                        .unwrap_or(true);
+                    let focus_ok = prev_focus
+                        .map(|pf| uia::foreground_focus_hwnd_id() == Some(pf))
+                        .unwrap_or(true);
+                    if attempt >= 1 && fg_ok && focus_ok {
+                        break;
+                    }
+                    if let Some(prev) = prev_fg {
+                        if uia::foreground().map(|w| w.id) != Some(prev) {
+                            let _ = uia::restore_foreground_window(prev);
+                        }
+                    }
+                    if let Some(pf) = prev_focus {
+                        if uia::foreground_focus_hwnd_id() != Some(pf) {
+                            let _ = uia::focus_hwnd_by_id(pf);
+                        }
+                    }
+                }
+                if let Some(prev) = prev_fg {
+                    if uia::foreground().map(|w| w.id) != Some(prev) {
+                        let _ = uia::restore_foreground_window(prev);
+                    }
+                }
+                if let Some(pf) = prev_focus {
+                    if uia::foreground_focus_hwnd_id() != Some(pf) {
+                        let _ = uia::focus_hwnd_by_id(pf);
+                    }
+                }
+                self.cursor = Point { x, y };
+                self.cursor_virtual = true;
+                self.last_click_px = Some((x, y));
+                return Ok("postmessage");
+            }
+
+            Err(CuError::BackgroundUnsupported(
+                "免焦点点位点击投递失败".into(),
+            ))
         }
 
         /// 发全局按键前确认目标仍持有前台；抢不到宁可失败也不向用户窗口发键。
@@ -473,6 +595,12 @@ mod windows_impl {
                 return Ok(());
             }
             let (px, py) = self.px(x, y);
+            // 目标非前台时优先零焦点点击：不拉前台、不改用户键盘焦点（顽固场景回退瞬时借道）。
+            if !self.target_foreground() {
+                if self.zero_focus_point_click(x, y, button, count).is_ok() {
+                    return Ok(());
+                }
+            }
             // 显式 pointer 通道：直接真鼠标瞬时借道，确保自绘控件/画布也能正常收到点击。
             if self.real_pointer {
                 self.with_real_pointer(|| input::click_at(Point { x: px, y: py }, button, count))?;
@@ -594,6 +722,10 @@ mod windows_impl {
             }
             let bound = self.bound_target().ok_or(CuError::NoForegroundWindow)?;
             let point_px = self
+                .last_click_px
+                .map(|(lx, ly)| self.px(lx, ly))
+                .or_else(|| {
+                self
                 .app
                 .as_ref()
                 .and_then(|app| self.computer.state(app))
@@ -607,12 +739,17 @@ mod windows_impl {
                         (f.origin.y + f.size.height / 2.0).round() as i32,
                     )
                 })
-                .or_else(|| uia::caret_screen_point(bound.pid));
+                .or_else(|| uia::caret_screen_point(bound.pid))
+                });
 
             let previous = crate::clipboard::read_text()?;
             crate::clipboard::write_text(text)?;
-            // 第一层（标准 Edit/RichEdit）：定向 WM_PASTE，不拉前台、不动光标、不发全局按键。
-            if uia::paste_edit_messages(bound.hwnd, point_px, bound.pid) {
+            // 第一层（标准 Edit/RichEdit）：定向 WM_PASTE，包前台锁防内部 SetFocus，不拉前台、不发全局按键。
+            let pasted = {
+                let _fg_lock = uia::ForegroundLockScope::acquire();
+                uia::paste_edit_messages(bound.hwnd, point_px, bound.pid)
+            };
+            if pasted {
                 let _ = crate::clipboard::restore(previous.as_deref());
                 return Ok(());
             }
@@ -1060,33 +1197,7 @@ mod windows_impl {
             count: u32,
         ) -> CuResult<&'static str> {
             self.ensure_target()?;
-            let Some(bound) = self.bound_target() else {
-                return Err(CuError::BackgroundUnsupported(
-                    "后台点位点击需要先绑定目标窗口".into(),
-                ));
-            };
-            let (px, py) = self.px(x, y);
-            if button == MouseButton::Left && count == 1 && !uia::is_minimized(bound.hwnd) {
-                if uia::click_button_at(bound.hwnd, px, py) {
-                    self.cursor = Point { x, y };
-                    return Ok("button-message");
-                }
-            }
-            let prev_fg = uia::foreground().map(|w| w.id).unwrap_or(0);
-            if uia::click_messages_at_root(bound.hwnd, px, py, bound.pid, button, count) {
-                // PostMessage WM_LBUTTONDOWN 会让原生 EDIT 在消息循环里自行 SetFocus 激活窗口；
-                // 等目标线程消费消息后把原前台静默还回去（不动真实鼠标、不发按键）。
-                if prev_fg != 0 {
-                    std::thread::sleep(std::time::Duration::from_millis(25));
-                    let _ = uia::restore_foreground_window(prev_fg);
-                }
-                self.cursor = Point { x, y };
-                return Ok("postmessage");
-            }
-            Err(CuError::BackgroundUnsupported(format!(
-                "后台点位点击投递失败（point=({x},{y})，hwnd={:#x}）",
-                bound.hwnd
-            )))
+            self.zero_focus_point_click(x, y, button, count)
         }
 
         fn background_click(

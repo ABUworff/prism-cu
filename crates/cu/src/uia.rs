@@ -144,8 +144,20 @@ pub fn click_button_at(root_id: u64, x: i32, y: i32) -> bool {
     if !class.contains("button") {
         return false;
     }
-    // SAFETY: 消息与参数都是纯值；BM_CLICK 由目标按钮自己处理。
-    unsafe { PostMessageW(Some(current), BM_CLICK, WPARAM(0), LPARAM(0)).is_ok() }
+    // SAFETY: 消息与参数都是纯值；同步投递带超时，确保 BM_CLICK 及按钮内部 SetFocus 在返回前处理完毕。
+    unsafe {
+        let mut result = 0usize;
+        windows::Win32::UI::WindowsAndMessaging::SendMessageTimeoutW(
+            current,
+            BM_CLICK,
+            WPARAM(0),
+            LPARAM(0),
+            windows::Win32::UI::WindowsAndMessaging::SMTO_ABORTIFHUNG,
+            300,
+            Some(&mut result),
+        )
+        .0 != 0
+    }
 }
 
 unsafe extern "system" fn collect_child(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -1140,27 +1152,34 @@ pub fn paste_edit_messages(
 
     let mut candidates: Vec<u64> = Vec::new();
     if let Some((x, y)) = point_px {
-        if let Some(id) = child_at_point_in(root_id, x, y) {
-            candidates.push(id);
+        // 点位锚定严格只认该点命中的编辑框：若最近点击落在按钮/画布上，绝不改投到窗口内其它编辑框。
+        let hit_id = child_at_point_in(root_id, x, y).unwrap_or(root_id);
+        let Some(hit_hwnd) = hwnd_from_id(hit_id) else {
+            return false;
+        };
+        if !edit_class_matches(hit_hwnd) {
+            return false;
         }
-    }
-    candidates.push(root_id);
-    let mut enumerated = Vec::new();
-    if let Some(root) = hwnd_from_id(root_id) {
-        unsafe {
-            let _ = EnumChildWindows(
-                Some(root),
-                Some(enum_collect_edit_children),
-                LPARAM(&mut enumerated as *mut Vec<u64> as isize),
-            );
+        candidates.push(hit_id);
+    } else {
+        candidates.push(root_id);
+        let mut enumerated = Vec::new();
+        if let Some(root) = hwnd_from_id(root_id) {
+            unsafe {
+                let _ = EnumChildWindows(
+                    Some(root),
+                    Some(enum_collect_edit_children),
+                    LPARAM(&mut enumerated as *mut Vec<u64> as isize),
+                );
+            }
         }
-    }
-    if point_px.is_none() && enumerated.len() > 1 {
-        return false;
-    }
-    for id in enumerated {
-        if !candidates.contains(&id) {
-            candidates.push(id);
+        if enumerated.len() > 1 {
+            return false;
+        }
+        for id in enumerated {
+            if !candidates.contains(&id) {
+                candidates.push(id);
+            }
         }
     }
 
@@ -1515,4 +1534,174 @@ mod tests {
         assert_eq!((positive.0 as u32) & 0xFFFF, 0x1234);
         assert_eq!(((positive.0 as u32) >> 16) & 0xFFFF, 0x00AB);
     }
+}
+
+/// 查询当前前台线程的键盘焦点子控件句柄（只读 `GetGUIThreadInfo`，用于校验与还原焦点位置）。
+pub fn foreground_focus_hwnd_id() -> Option<u64> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetGUIThreadInfo, GUITHREADINFO};
+    unsafe {
+        let mut info = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if GetGUIThreadInfo(0, &mut info).is_ok() {
+            let f = info.hwndFocus;
+            if !f.is_invalid() {
+                return u64::try_from(f.0.addr()).ok().filter(|&id| id != 0);
+            }
+        }
+    }
+    None
+}
+
+/// 临时给窗口挂上 `WS_EX_NOACTIVATE` 的 RAII 保护罩：在作用域内点击该窗口不会激活它、
+/// 也不会把键盘焦点从用户当前窗口夺走，离开作用域自动恢复原扩展样式。
+pub struct NoActivateScope {
+    hwnd: HWND,
+    old_style: isize,
+}
+
+impl NoActivateScope {
+    pub fn new(hwnd_id: u64) -> Self {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE,
+        };
+        const WS_EX_NOACTIVATE_BITS: isize = 0x0800_0000;
+        let mut applied = (None, 0isize);
+        if let Some(hwnd) = hwnd_from_id(hwnd_id) {
+            unsafe {
+                let old = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, old | WS_EX_NOACTIVATE_BITS);
+                if GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_NOACTIVATE_BITS != 0 {
+                    applied = (Some(hwnd), old);
+                }
+            }
+        }
+        Self {
+            hwnd: applied.0.unwrap_or(HWND(std::ptr::null_mut())),
+            old_style: applied.1,
+        }
+    }
+}
+
+impl Drop for NoActivateScope {
+    fn drop(&mut self) {
+        if !self.hwnd.0.is_null() {
+            unsafe {
+                windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
+                    self.hwnd,
+                    windows::Win32::UI::WindowsAndMessaging::GWL_EXSTYLE,
+                    self.old_style,
+                );
+            }
+        }
+    }
+}
+
+/// 判断目标点位命中的子控件是否为原生文本框，返回其句柄 id。
+pub fn edit_hwnd_at_point(root_id: u64, x_px: i32, y_px: i32) -> Option<u64> {
+    let target_id = child_at_point_in(root_id, x_px, y_px).unwrap_or(root_id);
+    let hwnd = hwnd_from_id(target_id)?;
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    let _ = root_id;
+    if edit_class_matches(hwnd) {
+        Some(target_id)
+    } else {
+        None
+    }
+}
+
+/// 不激活窗口、不转移键盘焦点，仅通过 `EM_CHARFROMPOS` + `EM_SETSEL` 把原生编辑框内部插入符
+/// 定位到指定屏幕物理像素位置（不触发 `WM_LBUTTONDOWN`，避免编辑框自行 SetFocus 抢焦点）。
+pub fn set_edit_caret_at_px(edit_id: u64, x_px: i32, y_px: i32) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{SendMessageTimeoutW, SMTO_ABORTIFHUNG};
+    const EM_CHARFROMPOS: u32 = 0x00D7;
+    const EM_SETSEL: u32 = 0x00B1;
+    let Some(hwnd) = hwnd_from_id(edit_id) else {
+        return false;
+    };
+    let mut pt = POINT { x: x_px, y: y_px };
+    unsafe {
+        if !ScreenToClient(hwnd, &mut pt).as_bool() {
+            return false;
+        }
+        let mut result: usize = 0;
+        let lparam = LPARAM((((pt.y as u16 as u32) << 16) | (pt.x as u16 as u32)) as isize);
+        let ok = SendMessageTimeoutW(
+            hwnd,
+            EM_CHARFROMPOS,
+            WPARAM(0),
+            lparam,
+            SMTO_ABORTIFHUNG,
+            200,
+            Some(&mut result),
+        );
+        if ok.0 == 0 {
+            return false;
+        }
+        let char_index = (result & 0xFFFF) as usize;
+        let mut sel_res: usize = 0;
+        let _ = SendMessageTimeoutW(
+            hwnd,
+            EM_SETSEL,
+            WPARAM(char_index),
+            LPARAM(char_index as isize),
+            SMTO_ABORTIFHUNG,
+            200,
+            Some(&mut sel_res),
+        );
+        true
+    }
+}
+
+/// 系统前台锁 RAII：在投递后台鼠标消息期间禁止任何进程切换前台窗口，离开作用域立即解锁。
+pub struct ForegroundLockScope {
+    locked: bool,
+}
+
+impl ForegroundLockScope {
+    pub fn acquire() -> Self {
+        #[link(name = "user32")]
+        extern "system" {
+            fn LockSetForegroundWindow(fLock: i32) -> i32;
+        }
+        let locked = unsafe { LockSetForegroundWindow(1) != 0 };
+        Self { locked }
+    }
+}
+
+impl Drop for ForegroundLockScope {
+    fn drop(&mut self) {
+        if self.locked {
+            #[link(name = "user32")]
+            extern "system" {
+                fn LockSetForegroundWindow(fLock: i32) -> i32;
+            }
+            unsafe {
+                let _ = LockSetForegroundWindow(0);
+            }
+        }
+    }
+}
+
+/// 判断屏幕物理点当前最上层可见窗口是否就是目标根窗口或其直属子控件（而非同进程弹窗或其它应用）。
+/// 只有返回 true 时，才允许对目标根窗口加临时免激活样式后做真鼠标点击。
+pub fn point_belongs_to_root(root_id: u64, x_px: i32, y_px: i32, expected_pid: u32) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GA_ROOT};
+    let root = match hwnd_from_id(root_id) {
+        Some(h) => h,
+        None => return false,
+    };
+    let hit = unsafe { WindowFromPoint(POINT { x: x_px, y: y_px }) };
+    if hit.0.is_null() {
+        return false;
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hit, Some(&mut pid)) };
+    if pid != expected_pid {
+        return false;
+    }
+    let ancestor = unsafe { GetAncestor(hit, GA_ROOT) };
+    ancestor == root
 }
