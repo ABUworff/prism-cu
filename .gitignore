@@ -1,0 +1,9 @@
+/target/
+/dist/
+/artifacts/
+*.log
+.env
+.env.*
+.workbuddy/
+.DS_Store
+/web/

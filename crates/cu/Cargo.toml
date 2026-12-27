@@ -1,0 +1,63 @@
+[package]
+name = "prism-cu"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+prism-shared = { workspace = true }
+prism-mcp = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+base64 = { workspace = true }
+getrandom = { workspace = true }
+image = { version = "0.25", default-features = false, features = ["png"] }
+computer-use-rs = { version = "0.3", optional = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+regex = { workspace = true }
+windows = { version = "0.62", optional = true, features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_System_DataExchange",
+  "Win32_System_Memory",
+  "Win32_System_Com",
+  "Win32_System_SystemInformation",
+  "Win32_System_Threading",
+  "Win32_Graphics_Gdi",
+  "Win32_UI_Accessibility",
+  "Win32_UI_HiDpi",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_Graphics_Dwm",
+] }
+
+[features]
+default = []
+# 真桌面后端；无头测试使用 MemoryBackend，不需要该 feature。
+native = ["computer-use-rs", "windows"]
+
+[dev-dependencies]
+tempfile = "3"
+
+[[bin]]
+name = "cu-server"
+path = "src/bin/cu-server.rs"
+
+[[bin]]
+name = "prism-mcp-server"
+path = "src/bin/prism-mcp-server.rs"
+
+[[bin]]
+name = "cu-probe"
+path = "src/bin/cu-probe.rs"
+required-features = ["native"]
+
+[[bin]]
+name = "cu-e2e"
+path = "src/bin/cu-e2e.rs"
+required-features = ["native"]

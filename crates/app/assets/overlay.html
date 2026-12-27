@@ -1,0 +1,1651 @@
+﻿<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>prism-cu 覆盖层</title>
+<link rel="stylesheet" href="assets/tokens.css">
+<style>
+  :root { --fade-out: 320ms; --fade-in: 420ms; }
+
+  /* 生产覆盖层：整页透明（真实桌面在窗口下方），按视口定位，全程鼠标穿透 */
+  html, body, .screen { background: transparent !important; }
+  html, body { margin: 0; height: 100%; overflow: hidden; }
+  body { color: var(--ink); }
+
+  /* 空闲隐藏：无事件时整层不可见，且不拦截鼠标；收到首个事件后由脚本恢复可见 */
+  .screen {
+    position: fixed; inset: 0; width: 100vw; height: 100vh;
+    overflow: hidden; opacity: 1;
+    transition: opacity var(--fade-out) var(--ease), visibility 0s linear 0s;
+  }
+  .screen.is-idle {
+    opacity: 0; visibility: hidden;
+    transition: opacity var(--fade-out) var(--ease), visibility 0s linear var(--fade-out);
+  }
+  .screen, .screen * { pointer-events: none !important; }
+
+  /* 外观开关（window.__prismConf 写入 html[data-conf-*]）：!important 压过引擎的内联显隐 */
+  html[data-conf-glow="off"] #glow { opacity: 0 !important; animation: none !important; }
+  html[data-conf-plate="off"] #plate { opacity: 0 !important; }
+  html[data-conf-telemetry="off"] #telemetry { display: none !important; }
+  html[data-conf-batch="off"] #batch { display: none !important; }
+  html[data-conf-winhl="off"] #winhl { display: none !important; }
+  html[data-conf-plane="off"] #plane { opacity: 0 !important; }
+  /* 强度三档（2026-12-19 实机反馈：边缘辉光加粗、扩散半径加大） */
+  html[data-strength="weak"] { --glow-strength: .85; --glow-line: 5px; --glow-spread: 40px; --gbw: 76px; --glow-rim: .58; --glow-line-a: .50; --glow-core-a: .22; }
+  html[data-strength="mid"] { --glow-strength: 1.25; --glow-line: 8px; --glow-spread: 60px; --gbw: 112px; --glow-rim: .76; --glow-line-a: .64; --glow-core-a: .31; }
+  html[data-strength="strong"] { --glow-strength: 1.75; --glow-line: 12px; --glow-spread: 84px; --gbw: 152px; --glow-rim: .9; --glow-line-a: .78; --glow-core-a: .42; }
+
+  /* ───────── 覆盖层（产品界面） ───────── */
+  .ovl { position: absolute; inset: 0; pointer-events: none; transition: opacity var(--fade-in) var(--ease); }
+  .ovl.is-fading { opacity: 0; transition-duration: var(--fade-out); }
+  .ovl > * { position: absolute; }
+
+  .float { background: var(--float); border: 1px solid var(--float-line); box-shadow: var(--shadow); }
+
+  /* 海浪周界辉光（暖雪色 #A07C5B / #C9AE93）：每边 3 层不同波长的 SVG 波浪带叠加。
+     波浪路径按周期函数生成、宽度留足 2 个周期，CSS 只动画 transform: translateX/Y 一个周期做无缝循环；
+     升降入场由外层 .w-rise 独立承担 transform/opacity，与内层波浪流动互不覆盖。 */
+  html[data-strength="weak"] { --gb-h: 104px; --wave-boost: .82; }
+  html[data-strength="mid"] { --gb-h: 152px; --wave-boost: 1; }
+  html[data-strength="strong"] { --gb-h: 204px; --wave-boost: 1.2; }
+
+  .glow {
+    z-index: 1;
+    left: 0; top: 0; width: 100%; height: 100%;
+    pointer-events: none; opacity: 1; visibility: visible;
+    transform: translateZ(0);
+    -webkit-backface-visibility: hidden;
+    backface-visibility: hidden;
+    will-change: opacity;
+  }
+  .wdefs { position: absolute; width: 0; height: 0; overflow: hidden; }
+  .wedge { position: absolute; overflow: hidden; pointer-events: none; }
+  .we-b { left: 0; right: 0; bottom: 0; height: var(--gb-h); }
+  .we-t { left: 0; right: 0; top: 0; height: var(--gb-h); }
+  .we-l { left: 0; top: 0; bottom: 0; width: var(--gb-h); }
+  .we-r { right: 0; top: 0; bottom: 0; width: var(--gb-h); }
+  .w-rise { position: absolute; inset: 0; will-change: transform, opacity; backface-visibility: hidden; -webkit-backface-visibility: hidden; }
+
+  .wwave { position: absolute; pointer-events: none; will-change: transform; overflow: visible; }
+  .wwave.wv-0 { opacity: calc(.36 * var(--wave-boost)); }
+  .wwave.wv-1 { opacity: calc(.46 * var(--wave-boost)); }
+  .wwave.wv-2 { opacity: calc(.5 * var(--wave-boost)); }
+
+  /* 横向浪（上下边）：沿 X 无缝漂移；纵向浪（左右边）：沿 Y 向上涌动 */
+  .wwave.h-drift-l { animation: waveDriftL var(--wd, 9s) linear infinite; }
+  .wwave.h-drift-r { animation: waveDriftR var(--wd, 11s) linear infinite; }
+  .wwave.v-rise { animation: waveRise var(--wd, 9s) linear infinite; }
+  @keyframes waveDriftL { from { transform: translateX(0); } to { transform: translateX(calc(-1 * var(--wp, 700px))); } }
+  @keyframes waveDriftR { from { transform: translateX(calc(-1 * var(--wp, 700px))); } to { transform: translateX(0); } }
+  @keyframes waveRise { from { transform: translateY(0); } to { transform: translateY(calc(-1 * var(--wp, 700px))); } }
+
+  /* 四角柔光池：把上下浪带与左右浪流在角部融成一体，不露直角接缝 */
+  .wcorner {
+    position: absolute; width: 320px; height: 320px; pointer-events: none; opacity: 1;
+    background: radial-gradient(circle, rgba(201,174,147,.36) 0%, rgba(160,124,91,.19) 28%, rgba(160,124,91,0) 70%);
+    transition: opacity 1200ms ease; will-change: opacity;
+  }
+  .wc-tl { left: -120px; top: -120px; }
+  .wc-tr { right: -120px; top: -120px; }
+  .wc-bl { left: -120px; bottom: -120px; }
+  .wc-br { right: -120px; bottom: -120px; }
+
+  /* 入场相位：底部浪先涌上来（s1），两侧浪流接着从底部向上爬（s2），顶部浪合拢（s3），整圈呼吸（s4） */
+  .we-b .w-rise { transition: transform 1250ms cubic-bezier(.16,.8,.28,1), opacity 620ms ease; }
+  .we-l .w-rise, .we-r .w-rise { transition: transform 1250ms cubic-bezier(.2,.7,.24,1), opacity 660ms ease; }
+  .we-t .w-rise { transition: transform 1020ms cubic-bezier(.2,.7,.24,1), opacity 640ms ease; }
+
+  .glow[data-stage="0"] .we-b .w-rise { opacity: 0; transform: translateY(108%); transition: none; }
+  .glow[data-stage="0"] .we-l .w-rise, .glow[data-stage="1"] .we-l .w-rise,
+  .glow[data-stage="0"] .we-r .w-rise, .glow[data-stage="1"] .we-r .w-rise { opacity: 0; transform: translateY(56%); transition: none; }
+  .glow[data-stage="0"] .we-t .w-rise, .glow[data-stage="1"] .we-t .w-rise, .glow[data-stage="2"] .we-t .w-rise { opacity: 0; transform: translateY(-72%); transition: none; }
+  .glow[data-stage="0"] .wcorner, .glow[data-stage="1"] .wcorner { opacity: 0; transition: none; }
+
+  .glow.is-breath { animation: ringbreath 4.2s ease-in-out infinite; }
+  .glow.is-off { opacity: 0; visibility: hidden; animation: none; }
+  .glow.is-out { opacity: 0; animation: none; transition: opacity 520ms var(--ease); }
+  @keyframes ringbreath { 0%, 100% { opacity: 1; } 50% { opacity: .76; } }
+
+  /* 状态头：Prism 大字（无边框）+ 下方居中的自适应小胶囊 */
+  /* 状态头固定屏幕上方居中；带投影保证浅色桌面可读 */
+  .plate { left: 50%; top: var(--s4); transform: translateX(-50%); display: flex; flex-direction: column; align-items: center; gap: 8px; z-index: 30; transition: top var(--dur-l) var(--ease), opacity var(--dur) var(--ease); }
+  .plate[data-pos="bottom"] { top: auto; bottom: var(--s4); }
+  .plate[data-pos="center"] { top: 50%; transform: translate(-50%, -50%); }
+  .plate.is-off { opacity: 0; }
+  /* Prism 字样持续流动辉光：底层柔光托底与海浪隔离 + 双色流光环绕漂移 + 字面流光扫过 */
+  .plate__aura { position: absolute; left: 50%; top: -24px; width: 430px; height: 136px; transform: translateX(-50%); pointer-events: none; z-index: -1; border-radius: 50%; background: radial-gradient(ellipse at center, rgba(255,251,242,.90) 0%, rgba(255,248,233,.68) 36%, rgba(255,245,226,.26) 60%, rgba(255,245,226,0) 80%); filter: blur(5px); }
+  .plate__aura::before, .plate__aura::after { content: ""; position: absolute; width: 230px; height: 100px; border-radius: 50%; filter: blur(16px); }
+  .plate__aura::before { left: 26px; top: 8px; background: radial-gradient(circle, rgba(63,214,192,.62) 0%, rgba(63,214,192,0) 70%); animation: auraFlowA 5.6s ease-in-out infinite; }
+  .plate__aura::after { right: 26px; bottom: 6px; background: radial-gradient(circle, rgba(255,214,146,.86) 0%, rgba(255,214,146,0) 70%); animation: auraFlowB 6.8s ease-in-out infinite; }
+  @keyframes auraFlowA { 0%, 100% { transform: translate(0, 0) scale(1); opacity: .68; } 50% { transform: translate(168px, 20px) scale(1.2); opacity: .98; } }
+  @keyframes auraFlowB { 0%, 100% { transform: translate(0, 0) scale(1.12); opacity: .9; } 50% { transform: translate(-168px, -18px) scale(.95); opacity: .56; } }
+  .plate__word { position: relative; font-family: var(--script); font-size: 64px; line-height: 1.05; font-weight: 400; color: #4A3423; background: linear-gradient(105deg, #4A3423 0%, #4A3423 30%, #FFFDF7 46%, #CFFBF0 51%, #4A3423 68%, #4A3423 100%); background-size: 280% 100%; -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent; animation: wordSheen 4.4s linear infinite; filter: drop-shadow(0 0 1px rgba(38,26,16,.5)) drop-shadow(0 2px 5px rgba(30,20,12,.34)) drop-shadow(0 0 20px rgba(255,241,208,.9)); }
+  @keyframes wordSheen { from { background-position: 140% 0; } to { background-position: -140% 0; } }
+  .plate__cap { color: var(--primary); }
+  .plate__cap[data-tone="warn"] { color: var(--warn); }
+  .plate__cap[data-tone="danger"] { color: var(--danger); }
+  .plate__cap[data-tone="ok"] { color: var(--ok); }
+  .plate__cap svg { display: block; overflow: visible; filter: drop-shadow(0 10px 24px rgba(38, 28, 18, .30)) drop-shadow(0 2px 4px rgba(38, 28, 18, .24)); }
+  .cap-dots { animation: dots 1.2s steps(1) infinite; }
+  @keyframes dots { 0% { opacity: .35; } 33% { opacity: .65; } 66% { opacity: 1; } }
+
+  /* 遥测 HUD：字段来自会话事件 */
+  .telemetry { z-index: 40; right: var(--s3); top: var(--s3); width: 208px; padding: var(--s2) 12px; border-radius: var(--r-card); }
+  .hud__title { font-size: 10px; color: var(--ink-3); letter-spacing: .06em; }
+  .hud__row { display: flex; justify-content: space-between; gap: var(--s2); }
+  .hud__row span:first-child { color: var(--ink-3); flex: none; }
+  .hud__row span:last-child { font-family: var(--mono); font-variant-numeric: tabular-nums; text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  /* 批量步骤 HUD（右上，遥测卡下方） */
+  .batch { z-index: 40; right: var(--s3); top: calc(var(--s3) + 158px); width: 188px; padding: var(--s2) 12px 12px; border-radius: var(--r-card); }
+  .batch__num { margin: 2px 0 var(--s2); font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: 16px; font-weight: 500; }
+  .batch__num small { font-size: 11px; color: var(--ink-3); font-weight: 400; }
+  .batch__segs { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 3px; }
+  .batch__segs i { height: 6px; border-radius: var(--r-ctl); background: var(--line); transition: background var(--dur) var(--ease); }
+  .batch__segs i.lit { background: var(--primary); }
+  .batch__segs i.cur { background: var(--primary-deep); }
+  .batch__sum { margin-top: var(--s2); color: var(--ink-2); }
+  .batch__sum:empty { display: none; }
+
+  /* 让出与归还卡（右下） */
+  .yieldcard { right: var(--s4); bottom: var(--s4); width: 264px; display: none; padding: var(--s3); border-radius: var(--r-card); }
+  .yieldcard[data-mode="yield"], .yieldcard[data-mode="return"] { display: block; }
+  .yieldcard__t { display: flex; align-items: center; gap: var(--s2); font-size: 16px; font-weight: 600; }
+  .yieldcard__t svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+  .yieldcard__d { margin-top: 4px; color: var(--ink-2); }
+  .yieldcard[data-mode="yield"] .yieldcard__t { color: var(--danger); }
+  .yieldcard[data-mode="return"] .yieldcard__t { color: var(--ok); }
+  .yieldcard[data-mode="yield"] .ret, .yieldcard[data-mode="return"] .yld { display: none; }
+
+  /* 目标窗口高亮：唯一的“框”，框的是窗口不是控件；仅前台（pointer）步骤显示，后台步骤隐藏 */
+  .winhl { display: none; }
+  /* 边缘框严格贴合事件里的 window 矩形（DIP）：不额外外扩、不位移。
+     呼吸只改 opacity（compositor 合成），不动 outline-offset/transform，位置恒定不抖。 */
+  .winhl__frame { position: absolute; inset: 0; border-radius: 6px; outline: 2px solid rgba(160, 124, 91, .85); outline-offset: 0; box-shadow: 0 0 14px rgba(var(--glow-rgb), .30), inset 0 0 10px rgba(var(--glow-rgb), .18); transform: translateZ(0); will-change: opacity; animation: winbreath 2.4s ease-in-out infinite; }
+  @keyframes winbreath { 0%, 100% { opacity: 1; } 50% { opacity: .78; } }
+  .winhl__frame i { position: absolute; width: 14px; height: 14px; border: 0 solid var(--primary-deep); }
+  .winhl__frame i:nth-child(1) { left: -1px; top: -1px; border-left-width: 2px; border-top-width: 2px; border-top-left-radius: 6px; }
+  .winhl__frame i:nth-child(2) { right: -1px; top: -1px; border-right-width: 2px; border-top-width: 2px; border-top-right-radius: 6px; }
+  .winhl__frame i:nth-child(3) { left: -1px; bottom: -1px; border-left-width: 2px; border-bottom-width: 2px; border-bottom-left-radius: 6px; }
+  .winhl__frame i:nth-child(4) { right: -1px; bottom: -1px; border-right-width: 2px; border-bottom-width: 2px; border-bottom-right-radius: 6px; }
+  .winhl__tag { position: absolute; left: 0; top: -24px; padding: 1px var(--s2); border-radius: var(--r-ctl); font: 10px/1.6 var(--mono); color: var(--primary-deep); }
+
+  /* 元素树扫描线：一条柔光线自上而下扫过目标窗口，不画元素框 */
+  .scan { display: none; overflow: hidden; }
+  .scan__line {
+    position: absolute; left: 0; right: 0; top: 0; height: 100%; will-change: transform;
+    background: linear-gradient(to bottom, rgba(var(--glow-rgb), 0) calc(100% - 72px), rgba(var(--glow-rgb), .08) calc(100% - 36px), rgba(var(--glow-rgb), .26) calc(100% - 10px), rgba(var(--glow-rgb), .6) calc(100% - 2px), rgba(var(--glow-rgb), 0) 100%);
+    animation: scanmove 1.2s linear infinite;
+  }
+  @keyframes scanmove { from { transform: translateY(-100%); } to { transform: translateY(72px); } }
+
+  /* 截图辉光：一道斜向光带从左下角扫到右上角 */
+  .shotglow { display: none; overflow: hidden; }
+  .shotglow__band {
+    position: absolute; left: 50%; top: 50%; width: var(--diag, 900px); height: var(--diag, 900px); will-change: transform, opacity;
+    transform: translate(-50%, -50%) rotate(45deg);
+    background: linear-gradient(to bottom, rgba(var(--glow-rgb), 0) 0%, rgba(var(--glow-rgb), 0) 41%, rgba(var(--glow-rgb), .14) 47%, rgba(var(--glow-rgb), .42) 50%, rgba(var(--glow-rgb), .14) 53%, rgba(var(--glow-rgb), 0) 59%, rgba(var(--glow-rgb), 0) 100%);
+    animation: shotsweep 1.1s cubic-bezier(.4, 0, .2, 1) infinite;
+  }
+  @keyframes shotsweep {
+    0% { transform: translate(-50%, -50%) rotate(45deg) translateY(50%); opacity: 0; }
+    12% { opacity: 1; }
+    88% { opacity: 1; }
+    100% { transform: translate(-50%, -50%) rotate(45deg) translateY(-50%); opacity: 0; }
+  }
+
+  /* ── 以下光标类元素全部为 SVG 绘制 ── */
+  .track { inset: 0; width: 100%; height: 100%; overflow: visible; }
+  .track .tr-line { stroke: var(--primary); stroke-width: 2; stroke-linecap: round; stroke-dasharray: .01 8; opacity: 0; transition: opacity var(--dur-l) var(--ease); }
+  .track .tr-start { fill: none; stroke: var(--primary); stroke-width: 1.5; opacity: 0; transition: opacity var(--dur) var(--ease); }
+  .track .tr-end { fill: var(--primary); opacity: 0; transition: opacity var(--dur) var(--ease); }
+
+  .hover, .sel { display: none; overflow: visible; }
+  .hv-band { fill: var(--primary-wash); }
+  .hv-dot { fill: var(--primary); }
+  .sl-band { fill: var(--primary-wash); }
+
+  .mark { width: 32px; height: 32px; overflow: visible; color: var(--primary); }
+  .mark[data-tone="warn"] { color: var(--warn); }
+  .mark svg { display: block; overflow: visible; }
+  .mk-ring { fill: none; stroke: currentColor; stroke-width: 1.5; transform-box: fill-box; transform-origin: center; animation: mkring 520ms var(--ease) forwards; }
+  .mk-ring--two { animation-delay: 90ms; }
+  .mk-dot { fill: currentColor; animation: mkdot 520ms linear forwards; }
+  .mk-corner { fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+  .mark.is-static .mk-ring, .mark.is-static .mk-dot { animation: none; opacity: 1; transform: scale(1); }
+  @keyframes mkring { from { transform: scale(.4); opacity: 1; } to { transform: scale(1.9); opacity: 0; } }
+  @keyframes mkdot { 0%, 60% { opacity: 1; } 100% { opacity: 0; } }
+
+  .cursor { left: 0; top: 0; width: 0; height: 0; transition: transform var(--dur-l) var(--ease); }
+  /* agent 光标：复用 agent-cursor 矢量造型（浅色圆角主体 + 深色描边 + 青色呼吸光晕），left/top 由 JS 按热点偏移 */
+  .plane { position: absolute; left: 0; top: 0; width: 44px; height: 44px; pointer-events: none; line-height: 0; opacity: 0; transition: opacity var(--dur) var(--ease); }
+  .plane svg { display: block; overflow: visible; }
+  #plane .glow { animation: agentCurBreathe 1.6s ease-in-out infinite; }
+  #plane .spin { animation: agentCurSpin 1.6s linear infinite; }
+  #plane .pulse { animation: agentCurPulse 1.6s ease-in-out infinite; }
+  html.is-still #plane .glow, html.is-still #plane .spin, html.is-still #plane .pulse { animation: none; }
+  @keyframes agentCurBreathe { 0%, 100% { opacity: .06; transform: scale(.93); } 50% { opacity: var(--amax); transform: scale(1.02); } }
+  @keyframes agentCurSpin { to { transform: rotate(360deg); } }
+  @keyframes agentCurPulse { 0%, 100% { opacity: .45; transform: scale(.78); } 50% { opacity: 1; transform: scale(1.15); } }
+  .sym, .sym2 { position: absolute; opacity: 0; transition: opacity var(--dur) var(--ease); color: var(--primary-deep); }
+  .sym { left: 10px; top: -30px; }
+  .sym2 { left: 0; top: 0; }
+  .sym.is-on, .sym2.is-on { opacity: 1; }
+  .sym[data-tone="warn"], .sym2[data-tone="warn"] { color: var(--warn); }
+  .sym[data-tone="danger"], .sym2[data-tone="danger"] { color: var(--danger); }
+  .sym[data-tone="ok"], .sym2[data-tone="ok"] { color: var(--ok); }
+  .sym svg, .sym2 svg { display: block; overflow: visible; filter: drop-shadow(0 1px 1.5px rgba(58, 46, 36, .28)); }
+  .tile { transform-box: fill-box; transform-origin: center; animation: breathe 1.6s ease-in-out infinite; }
+  .ic { fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+  .key { fill: currentColor; font: 500 13px var(--mono); }
+  @keyframes breathe { 0%, 100% { transform: scale(1); opacity: 1; } 50% { transform: scale(1.04); opacity: .72; } }
+
+  .cap-bg { fill: var(--float); stroke: currentColor; stroke-opacity: .55; }
+  .cap-text { fill: var(--ink); font: 500 12px var(--font); }
+
+  /* 系统指针：只在人类接管时出现 */
+  .sysptr { left: 0; top: 0; width: 20px; height: 28px; opacity: 0; transition: transform var(--dur-l) var(--ease), opacity var(--dur) var(--ease); }
+  .sysptr svg { display: block; width: 20px; height: 28px; overflow: visible; }
+
+  /* 尺寸标注（默认关闭，保留为内部调试图层） */
+  .annot { inset: 0; display: none; }
+  .annot.is-on { display: block; }
+  .annot__box { position: absolute; border: 1px dashed var(--warn); border-radius: var(--r-ctl); }
+  .annot__tag { position: absolute; padding: 1px 6px; border-radius: var(--r-ctl); background: var(--inverse); color: var(--inverse-ink); font: 10px/1.6 var(--mono); white-space: nowrap; }
+
+  /* 定格模式（?still）：关掉全部过渡与动画，用于截图核对落位 */
+  .is-still *, .is-still *::before, .is-still *::after { transition: none !important; animation: none !important; }
+</style>
+</head>
+<body>
+<!-- 生产覆盖层：只保留产品视觉；窗口本身透明、点击穿透，空闲时整层不可见 -->
+<div class="screen is-idle" id="screen">
+  <div class="ovl" id="ovl">
+    <div class="glow is-off" id="glow" data-stage="0" aria-hidden="true">
+      <svg class="wdefs" aria-hidden="true"><defs>
+        <linearGradient id="wg-b" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" style="stop-color:#C9AE93" stop-opacity=".62"/><stop offset="30%" style="stop-color:#A07C5B" stop-opacity=".45"/><stop offset="62%" style="stop-color:#A07C5B" stop-opacity=".23"/><stop offset="100%" style="stop-color:#A07C5B" stop-opacity="0"/>
+        </linearGradient>
+        <linearGradient id="wg-t" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" style="stop-color:#C9AE93" stop-opacity=".62"/><stop offset="30%" style="stop-color:#A07C5B" stop-opacity=".45"/><stop offset="62%" style="stop-color:#A07C5B" stop-opacity=".23"/><stop offset="100%" style="stop-color:#A07C5B" stop-opacity="0"/>
+        </linearGradient>
+        <linearGradient id="wg-l" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" style="stop-color:#C9AE93" stop-opacity=".62"/><stop offset="30%" style="stop-color:#A07C5B" stop-opacity=".45"/><stop offset="62%" style="stop-color:#A07C5B" stop-opacity=".23"/><stop offset="100%" style="stop-color:#A07C5B" stop-opacity="0"/>
+        </linearGradient>
+        <linearGradient id="wg-r" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" style="stop-color:#C9AE93" stop-opacity=".62"/><stop offset="30%" style="stop-color:#A07C5B" stop-opacity=".45"/><stop offset="62%" style="stop-color:#A07C5B" stop-opacity=".23"/><stop offset="100%" style="stop-color:#A07C5B" stop-opacity="0"/>
+        </linearGradient>
+      </defs></svg>
+      <div class="wedge we-b" data-edge="b"><div class="w-rise"></div></div>
+      <div class="wedge we-r" data-edge="r"><div class="w-rise"></div></div>
+      <div class="wedge we-t" data-edge="t"><div class="w-rise"></div></div>
+      <div class="wedge we-l" data-edge="l"><div class="w-rise"></div></div>
+      <div class="wcorner wc-tl"></div>
+      <div class="wcorner wc-tr"></div>
+      <div class="wcorner wc-bl"></div>
+      <div class="wcorner wc-br"></div>
+    </div>
+
+    <div class="winhl" id="winhl"><div class="winhl__frame"><i></i><i></i><i></i><i></i><span class="winhl__tag float">目标窗口</span></div></div>
+
+    <div class="scan" id="scan"><div class="scan__line"></div></div>
+    <div class="shotglow" id="shotglow"><div class="shotglow__band"></div></div>
+
+    <div class="telemetry float" id="telemetry"></div>
+
+    <div class="batch float" id="batch">
+      <div class="hud__title">批量操作</div>
+      <div class="batch__num"><span id="batchNum">00</span> <small>/ <span id="batchTotal">00</span></small></div>
+      <div class="batch__segs" id="batchSegs"></div>
+      <div class="batch__sum" id="batchSum"></div>
+    </div>
+
+    <div class="plate" id="plate" data-pos="top">
+      <div class="plate__aura" aria-hidden="true"></div>
+      <div class="plate__word">Prism</div>
+      <div class="plate__cap" id="plateCap" data-tone="primary"></div>
+    </div>
+
+    <div class="yieldcard float" id="yieldCard" data-mode="">
+      <div class="yieldcard__t yld"><svg viewBox="0 0 18 18"><circle cx="9" cy="6" r="3"/><path d="M3.5 15.5c.6-3 2.7-4.5 5.5-4.5s4.9 1.5 5.5 4.5"/></svg>交给你操作</div>
+      <div class="yieldcard__d yld">检测到你的输入，已暂停</div>
+      <div class="yieldcard__t ret"><svg viewBox="0 0 18 18"><path d="M3.5 9.5l3.5 3.5 7.5-8"/></svg>已交还控制</div>
+      <div class="yieldcard__d ret">你已停手，继续操作</div>
+    </div>
+
+    <svg class="track" id="track" aria-hidden="true"><line class="tr-line" id="trackLine" x1="0" y1="0" x2="0" y2="0"/><circle class="tr-start" id="trackStart" r="5"/><rect class="tr-end" id="trackEnd" width="8" height="8" rx="2"/></svg>
+
+    <div class="hover" id="hover"></div>
+    <div class="sel" id="sel"></div>
+    <div class="mark" id="mark"></div>
+
+    <div class="cursor" id="cursor">
+      <div class="plane" id="plane" aria-hidden="true" style="opacity:0"></div>
+      <div class="sym" id="sym"></div>
+    </div>
+    <div class="sym2" id="sym2"></div>
+
+    <div class="sysptr" id="sysptr"><svg viewBox="0 0 20 28" aria-hidden="true"><path d="M3 2 L3 22 L8 17.2 L11.4 25 L14.4 23.6 L11 16 L18 16 Z" fill="#FFFCF7" stroke="#5C4E40" stroke-width="1.4" stroke-linejoin="round"/></svg></div>
+
+    <div class="annot" id="annot"></div>
+  </div>
+</div>
+
+<script>
+(function () {
+  'use strict';
+
+  var $ = function (s, r) { return (r || document).querySelector(s); };
+  var $$ = function (s, r) { return Array.prototype.slice.call((r || document).querySelectorAll(s)); };
+  function el(tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
+  function pad2(n) { return (n < 10 ? '0' : '') + n; }
+  function esc(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
+
+  var screenEl = $('#screen');
+  var stateTimers = [];
+  function later(fn, ms) { var id = setTimeout(fn, ms); stateTimers.push(id); return id; }
+  function clearTimers() { stateTimers.forEach(clearTimeout); stateTimers = []; }
+
+  var els = {
+    ovl: $('#ovl'), glow: $('#glow'), plate: $('#plate'), plateCap: $('#plateCap'),
+    telemetry: $('#telemetry'), batch: $('#batch'), batchNum: $('#batchNum'), batchTotal: $('#batchTotal'), batchSegs: $('#batchSegs'), batchSum: $('#batchSum'),
+    yieldCard: $('#yieldCard'), winhl: $('#winhl'),
+    trackLine: $('#trackLine'), trackStart: $('#trackStart'), trackEnd: $('#trackEnd'),
+    hover: $('#hover'), sel: $('#sel'), mark: $('#mark'), cursor: $('#cursor'), plane: $('#plane'),
+    sym: $('#sym'), sym2: $('#sym2'), scan: $('#scan'), shot: $('#shotglow'),
+    sysptr: $('#sysptr'), annot: $('#annot')
+  };
+
+  /* ── 外观配置（window.__prismConf 写入；缺省全开 · mid · top） ── */
+  var CONF = { glow: true, plate: true, strength: 'mid', position: 'top', telemetry: true, batchHud: true, winhl: true, plane: true };
+  var layers = {
+    glow: true, plate: true, telemetry: true, batch: true, yieldcard: true, winhl: true, plane: true,
+    sym: true, mark: true, track: true, hover: true, sel: true, scan: true, shot: true, sysptr: true, annot: false
+  };
+  function applyConf() {
+    var root = document.documentElement;
+    root.setAttribute('data-conf-glow', CONF.glow ? 'on' : 'off');
+    root.setAttribute('data-conf-plate', CONF.plate ? 'on' : 'off');
+    root.setAttribute('data-conf-telemetry', CONF.telemetry ? 'on' : 'off');
+    root.setAttribute('data-conf-batch', CONF.batchHud ? 'on' : 'off');
+    root.setAttribute('data-conf-winhl', CONF.winhl ? 'on' : 'off');
+    root.setAttribute('data-conf-plane', CONF.plane ? 'on' : 'off');
+    root.setAttribute('data-strength', CONF.strength);
+    els.plate.dataset.pos = CONF.position;
+    if (typeof waveSig !== 'undefined') waveSig = '';
+  }
+
+  /* ── 桥接/调试状态 ── */
+  var feedCount = 0, lastEvent = null, lastKind = null, unknownEvents = 0;
+  var curStatus = 'idle', lastNote = '';
+
+  /* ── SVG 图形：符号块 / 胶囊 / 落点 / 悬停 / 选区（全部矢量绘制，不用 CSS 盒子） ── */
+  var ICON = {
+    type: '<path d="M5 3h8M5 15h8M9 3v12"/>',
+    scroll: '<rect x="5.5" y="2.5" width="7" height="13" rx="3.5"/><path d="M9 5.5v3.2M7.4 6.6 9 5l1.6 1.6"/>',
+    grounding: '<path d="M3 6.5V3h3.5M11.5 3H15v3.5M15 11.5V15h-3.5M6.5 15H3v-3.5"/><path d="M6.4 6.6 9 12l2.6-5.4"/>',
+    unavailable: '<circle cx="9" cy="9" r="6"/><path d="M4.8 13.2l8.4-8.4"/>',
+    off: '<circle cx="9" cy="9" r="6"/><path d="M5.5 9h7"/>',
+    person: '<circle cx="9" cy="6" r="3"/><path d="M3.5 15.5c.6-3 2.7-4.5 5.5-4.5s4.9 1.5 5.5 4.5"/>',
+    check: '<path d="M3.5 9.5l3.5 3.5 7.5-8"/>',
+    pause: '<rect x="3" y="3" width="12" height="12" rx="3"/><path d="M7.3 6.5v5M10.7 6.5v5"/>'
+  };
+  /* 符号块：纯图标，不画底板与边框（agent 光标是唯一常驻实体光标） */
+  function tileSVG(kind) {
+    if (kind === 'esc') {
+      return '<svg width="34" height="20" viewBox="0 0 34 20" aria-hidden="true"><g class="tile"><text class="key" x="17" y="15" text-anchor="middle">Esc</text></g></svg>';
+    }
+    return '<svg width="22" height="22" viewBox="0 0 18 18" aria-hidden="true"><g class="tile"><g class="ic">' + (ICON[kind] || '') + '</g></g></svg>';
+  }
+
+  var measureCtx = null;
+  try { measureCtx = document.createElement('canvas').getContext('2d'); } catch (e) { measureCtx = null; }
+  function textWidth(t) {
+    if (measureCtx && typeof measureCtx.measureText === 'function') {
+      measureCtx.font = '500 12px Inter, "PingFang SC", "Source Han Sans SC", "Microsoft YaHei", system-ui, sans-serif';
+      return measureCtx.measureText(t).width;
+    }
+    return String(t).length * 12;
+  }
+  /* 状态头下方的小胶囊：宽度随文案自适应，文字整体居中 */
+  function plateCapsuleSVG(text, dots) {
+    var tw = Math.ceil(textWidth(text)), dw = dots ? Math.ceil(textWidth('……')) : 0;
+    var w = tw + dw + 28;
+    return '<svg width="' + w + '" height="24" viewBox="0 0 ' + w + ' 24" aria-hidden="true"><rect class="cap-bg" x="0.5" y="0.5" width="' + (w - 1) + '" height="23" rx="11.5"/><text class="cap-text" x="' + (w / 2) + '" y="16" text-anchor="middle">' + esc(text) + (dots ? '<tspan class="cap-dots">……</tspan>' : '') + '</text></svg>';
+  }
+  function markSVG(kind) {
+    var ring = '<circle class="mk-ring" cx="16" cy="16" r="7"/>', extra = '';
+    if (kind === 'double') extra = '<circle class="mk-ring mk-ring--two" cx="16" cy="16" r="11"/>';
+    if (kind === 'right') extra = '<path class="mk-corner" d="M24 9h6v6"/>';
+    return '<svg width="32" height="32" viewBox="0 0 32 32" aria-hidden="true">' + ring + extra + '<circle class="mk-dot" cx="16" cy="16" r="2.5"/></svg>';
+  }
+  function hoverSVG(w, h) {
+    return '<svg width="' + w + '" height="' + h + '" viewBox="0 0 ' + w + ' ' + h + '" aria-hidden="true"><rect class="hv-band" x="0" y="0" width="' + w + '" height="' + h + '" rx="5"/><circle class="hv-dot" cx="' + (w / 2) + '" cy="' + (h / 2) + '" r="3"/></svg>';
+  }
+  function selSVG(w, h) {
+    return '<svg width="' + w + '" height="' + h + '" viewBox="0 0 ' + w + ' ' + h + '" aria-hidden="true"><rect class="sl-band" x="0" y="0" width="' + w + '" height="' + h + '"/></svg>';
+  }
+
+  /* ── 文案表：只出中文短句，不出现工具名 / 事件名 / 英文状态名 ── */
+  var COPY = {
+    idle: '正在待命',
+    kind: {
+      move: '正在移动', click: '正在点击', double_click: '正在双击',
+      right_click: '正在右键点击', drag: '正在拖动', type: '正在输入',
+      scroll: '正在滚动', grounding: '视觉定位',
+      observe: '正在获取元素树', screenshot: '正在截图', wait: '正在等待', key: '正在按键'
+    },
+    yield: '已让出，等待你操作',
+    escWarn: '再按一次 Esc 立即急停',
+    stopped: '已急停',
+    resumed: '已恢复',
+    grounding: '视觉定位',
+    code: {
+      STALE_REF: '目标已变化', REF_NOT_FOUND: '目标已失效', REF_OUT_OF_RANGE: '目标已失效',
+      NO_FOREGROUND_WINDOW: '没有可操作的前台窗口', TARGET_NOT_FOREGROUND: '目标窗口不在前台',
+      TARGET_CHANGED: '目标窗口已切换', ELEVATED_WINDOW: '该窗口需要管理员权限',
+      UIA_UNAVAILABLE: '操作能力不可用', BACKEND_UNAVAILABLE: '操作能力不可用', BACKEND: '操作能力不可用',
+      TARGET_OFFSCREEN: '目标在屏幕外', YIELDED: '已让出', VERIFY_FAILED: '操作未生效',
+      CAPTURE_FAILED: '截屏失败', SHOT_DISABLED: '截屏已禁用', CLIPBOARD_BUSY: '剪贴板被占用',
+      POINTER_DISABLED: '指针操作已禁用', INVALID_CLICK_SUPPRESSED: '界面无变化，未重复点击',
+      POINTER_LIMIT: '连续操作已放缓', BACKGROUND_UNSUPPORTED: '该动作不支持后台',
+      DANGEROUS_REQUIRES_APPROVAL: '危险操作，等待确认', MODEL_UNAVAILABLE: '模型不可用',
+      REGION_OUT_OF_BOUNDS: '目标超出范围', NOT_AVAILABLE: '该操作不可用'
+    }
+  };
+  function capsuleText(kind, mode, button) {
+    var k = (kind === 'click' && button === 'right') ? 'right_click' : kind;
+    var t = COPY.kind[k] || COPY.idle;
+    if (mode === 'background') t = t.indexOf('正在') >= 0 ? t.replace('正在', '正在后台') : '后台' + t;
+    return t;
+  }
+  function withDots(t) { return /正在/.test(t) && !/……$/.test(t) ? t + '……' : t; }
+
+  var RGB = { primary: '160, 124, 91', warn: '176, 138, 74', danger: '196, 92, 92', ok: '78, 138, 112', indigo: '91, 84, 232' };
+  var glowMode = 'state', breath = true, curTone = 'primary';
+
+  var last = { x: 0, y: 0 }, prev = { x: 0, y: 0 }, hasPt = false;
+
+  /* ── 基础绘制 ── */
+  function place(pt, instant) {
+    if (instant) els.cursor.style.transition = 'none';
+    els.cursor.style.transform = 'translate(' + pt.x + 'px,' + pt.y + 'px)';
+    if (instant) { void els.cursor.offsetWidth; els.cursor.style.transition = ''; }
+  }
+  function showOverlay(on) {
+    els.ovl.classList.toggle('is-fading', !on);
+    screenEl.classList.toggle('is-idle', !on);
+  }
+var AgentCursorGeom = (function () {
+var OL = 1.5, BODY = '#FBF9F5', BODY2 = '#E8E4DB', INK = '#23262F', GLOW = '#3FD6C0';
+function f(n) { return Math.round(n * 100) / 100; }
+function sub(a, b) { return [a[0] - b[0], a[1] - b[1]]; }
+function add(a, b) { return [a[0] + b[0], a[1] + b[1]]; }
+function mul(a, s) { return [a[0] * s, a[1] * s]; }
+function len(a) { return Math.sqrt(a[0] * a[0] + a[1] * a[1]); }
+function norm(a) { var l = len(a) || 1; return [a[0] / l, a[1] / l]; }
+function scaleAbout(pts, c, s) { return pts.map(function (p) { return [c[0] + (p[0] - c[0]) * s, c[1] + (p[1] - c[1]) * s]; }); }
+
+function roundedPath(pts, radii) {
+  var n = pts.length, d = '', i, k;
+  if (typeof radii === 'number') { var rr = []; for (i = 0; i < n; i++) rr.push(radii); radii = rr; }
+  for (i = 0; i < n; i++) {
+    var p = pts[i], prev = pts[(i - 1 + n) % n], nxt = pts[(i + 1) % n];
+    var u = norm(sub(prev, p)), v = norm(sub(nxt, p));
+    var dot = Math.max(-1, Math.min(1, u[0] * v[0] + u[1] * v[1]));
+    var th = Math.acos(dot), r = radii[i];
+    if (r <= 0 || th > Math.PI - 1e-3) { d += (i ? 'L' : 'M') + f(p[0]) + ' ' + f(p[1]); continue; }
+    var t = r / Math.tan(th / 2);
+    var maxT = 0.5 * Math.min(len(sub(prev, p)), len(sub(nxt, p)));
+    if (t > maxT) { t = maxT; r = t * Math.tan(th / 2); }
+    var a = add(p, mul(u, t)), b = add(p, mul(v, t));
+    var c = add(p, mul(norm(add(u, v)), r / Math.sin(th / 2)));
+    var a0 = Math.atan2(a[1] - c[1], a[0] - c[0]), a1 = Math.atan2(b[1] - c[1], b[0] - c[0]);
+    var dd = a1 - a0;
+    while (dd > Math.PI) dd -= 2 * Math.PI;
+    while (dd < -Math.PI) dd += 2 * Math.PI;
+    var steps = Math.max(8, Math.round(Math.abs(dd) / (Math.PI / 2) * 24));
+    for (k = 0; k <= steps; k++) {
+      var ang = a0 + dd * k / steps;
+      d += (i || k ? 'L' : 'M') + f(c[0] + r * Math.cos(ang)) + ' ' + f(c[1] + r * Math.sin(ang));
+    }
+  }
+  return d + 'Z';
+}
+
+function apex(pts, radii, i) {
+  var n = pts.length, p = pts[i], u = norm(sub(pts[(i - 1 + n) % n], p)), v = norm(sub(pts[(i + 1) % n], p));
+  var th = Math.acos(Math.max(-1, Math.min(1, u[0] * v[0] + u[1] * v[1])));
+  var bis = norm(add(u, v)), inside = radii[i] * (1 / Math.sin(th / 2) - 1);
+  return [f(p[0] + bis[0] * (inside - OL)), f(p[1] + bis[1] * (inside - OL))];
+}
+
+function poly(pts, radii) {
+  var d = roundedPath(pts, radii);
+  return { ink: '<path d="' + d + '" fill="' + INK + '" stroke="' + INK + '" stroke-width="' + (2 * OL) + '" stroke-linejoin="round"/>',
+           body: '<path d="' + d + '" fill="url(#ac-bg)"/>' };
+}
+function capsule(a, b, w) {
+  function ln(col, sw) {
+    return '<line x1="' + f(a[0]) + '" y1="' + f(a[1]) + '" x2="' + f(b[0]) + '" y2="' + f(b[1]) + '" stroke="' + col + '" stroke-width="' + f(sw) + '" stroke-linecap="round"/>';
+  }
+  return { ink: ln(INK, w + 2 * OL), body: ln('url(#ac-bg)', w) };
+}
+function ring(c, r, w) {
+  function ci(col, sw) { return '<circle cx="' + c[0] + '" cy="' + c[1] + '" r="' + r + '" fill="none" stroke="' + col + '" stroke-width="' + f(sw) + '"/>'; }
+  return { ink: ci(INK, w + 2 * OL), body: ci('url(#ac-bg)', w) };
+}
+function arc(c, r, a0, sweep, w) {
+  var s = [c[0] + r * Math.cos(a0 * Math.PI / 180), c[1] + r * Math.sin(a0 * Math.PI / 180)];
+  var e = [c[0] + r * Math.cos((a0 + sweep) * Math.PI / 180), c[1] + r * Math.sin((a0 + sweep) * Math.PI / 180)];
+  var d = 'M' + f(s[0]) + ' ' + f(s[1]) + 'A' + r + ' ' + r + ' 0 ' + (sweep > 180 ? 1 : 0) + ' 1 ' + f(e[0]) + ' ' + f(e[1]);
+  function p(col, sw) { return '<path d="' + d + '" fill="none" stroke="' + col + '" stroke-width="' + f(sw) + '" stroke-linecap="round"/>'; }
+  return { ink: p(INK, w + 2 * OL), body: p('url(#ac-bg)', w), spin: c };
+}
+function disc(c, r) {
+  return { ink: '<circle cx="' + c[0] + '" cy="' + c[1] + '" r="' + f(r + OL) + '" fill="' + INK + '"/>',
+           body: '<circle cx="' + c[0] + '" cy="' + c[1] + '" r="' + r + '" fill="url(#ac-bg)"/>' };
+}
+function rrect(x0, y0, x1, y1, r) { return poly([[x0, y0], [x1, y0], [x1, y1], [x0, y1]], r); }
+
+var ARROW = { pts: [[4.6, 4.6], [26.8, 12.4], [15.9, 15.9], [12.4, 26.8]],
+              r: [1.0, 2.6, 1.6, 2.6], tip: [4.6, 4.6] };
+function arrowGroup(s) {
+  return { prims: [poly(scaleAbout(ARROW.pts, ARROW.tip, s), ARROW.r.map(function (x) { return x * s; }))] };
+}
+function spinnerGroup(c, r) {
+  return { under: '<circle cx="' + c[0] + '" cy="' + c[1] + '" r="' + r + '" fill="none" stroke="#23262F" stroke-opacity=".18" stroke-width="2"/>',
+           prims: [arc(c, r, -90, 250, 2.0)] };
+}
+function sizeArm(ang, inner, stemEnd, tip, base, half, stem) {
+  var d = [Math.cos(ang * Math.PI / 180), Math.sin(ang * Math.PI / 180)], n = [-d[1], d[0]], c = [16, 16];
+  var head = poly([add(c, mul(d, tip)), add(add(c, mul(d, base)), mul(n, half)), add(add(c, mul(d, base)), mul(n, -half))], 0.9);
+  return [capsule(add(c, mul(d, inner)), add(c, mul(d, stemEnd)), stem), head];
+}
+function sizeGroup(ang, o) {
+  return { prims: sizeArm(ang, 0, o.stemEnd, o.tip, o.base, o.half, o.stem).concat(sizeArm(ang + 180, 0, o.stemEnd, o.tip, o.base, o.half, o.stem)) };
+}
+function sizeAllGroup() {
+  var prims = [];
+  [0, 90, 180, 270].forEach(function (a) { prims = prims.concat(sizeArm(a, 5.2, 8.4, 11.4, 7.8, 3.4, 2.8)); });
+  return { prims: prims };
+}
+var SZ = { stemEnd: 8.0, tip: 11.6, base: 7.4, half: 3.6, stem: 3.4 };
+
+function droplet() {
+  var c = [17.6, 17.6], r = 7.6, tip = [4.6, 4.6], dist = len(sub(tip, c));
+  var base = Math.atan2(tip[1] - c[1], tip[0] - c[0]), off = Math.acos(r / dist);
+  var pts = [tip], a0 = base + off, a1 = base - off + 2 * Math.PI, i;
+  for (i = 0; i <= 48; i++) { var a = a0 + (a1 - a0) * i / 48; pts.push([c[0] + r * Math.cos(a), c[1] + r * Math.sin(a)]); }
+  var radii = [0.9]; for (i = 1; i < pts.length; i++) radii.push(0);
+  return { pts: pts, radii: radii };
+}
+
+var UP = { pts: [[16, 4], [25.5, 19], [19.6, 17.6], [19.6, 27.5], [12.4, 27.5], [12.4, 17.6], [6.5, 19]], r: [1.0, 3.2, 1.4, 2.2, 2.2, 1.4, 3.2] };
+var DROP = droplet();
+var arrowHot = apex(ARROW.pts, ARROW.r, 0);
+
+var HAND_HOT = [12.1, 3.2];
+var HAND_GEO = { index: [[12.1, 6.6], [12.1, 17.5], 5.0], thumb: [[8.2, 19.8], [11.8, 24.6], 4.6],
+  rects: [[9.2, 15.5, 27.2, 28.0, 5.2], [14.6, 10.8, 18.8, 21, 2.1], [18.8, 12.0, 23.0, 21, 2.1], [23.0, 13.8, 27.2, 21, 2.1]],
+  seps: [[14.6, 13.1, 18.6], [18.8, 14.3, 18.6], [23, 16.1, 18.6]] };
+function handGroup(s, dx, dy) {
+  dx = dx || 0; dy = dy || 0;
+  var sc = function (p) { return [HAND_HOT[0] + (p[0] - HAND_HOT[0]) * s + dx, HAND_HOT[1] + (p[1] - HAND_HOT[1]) * s + dy]; };
+  var g = HAND_GEO, prims = [capsule(sc(g.index[0]), sc(g.index[1]), g.index[2] * s), capsule(sc(g.thumb[0]), sc(g.thumb[1]), g.thumb[2] * s)];
+  g.rects.forEach(function (r) { var a = sc([r[0], r[1]]), b = sc([r[2], r[3]]); prims.push(rrect(a[0], a[1], b[0], b[1], r[4] * s)); });
+  var d = '';
+  g.seps.forEach(function (q) { var a = sc([q[0], q[1]]), b = sc([q[0], q[2]]); d += 'M' + f(a[0]) + ' ' + f(a[1]) + 'L' + f(b[0]) + ' ' + f(b[1]); });
+  return { prims: prims, top: '<path d="' + d + '" fill="none" stroke="' + INK + '" stroke-width="' + f(s) + '" stroke-linecap="round"/>' };
+}
+function personBadge() {
+  return { prims: [disc([25.2, 22.4], 2.1), rrect(21.3, 25.2, 29.1, 29.2, 2.0)] };
+}
+function dropPts(tip, c, r, n) {
+  var dist = len(sub(tip, c)), base = Math.atan2(tip[1] - c[1], tip[0] - c[0]), off = Math.acos(r / dist);
+  var pts = [tip], a0 = base + off, a1 = base - off + 2 * Math.PI, i;
+  for (i = 0; i <= n; i++) { var a = a0 + (a1 - a0) * i / n; pts.push([c[0] + r * Math.cos(a), c[1] + r * Math.sin(a)]); }
+  return pts;
+}
+function pinBadge() {
+  var pts = dropPts([25.2, 29.6], [25.2, 22.8], 3.0, 40), radii = [0.6], i;
+  for (i = 1; i < pts.length; i++) radii.push(0);
+  return { prims: [poly(pts, radii)], top: '<circle cx="25.2" cy="22.8" r="1.15" fill="' + INK + '"/>' };
+}
+function splitGroup(vertical) {
+  var m = function (p) { return vertical ? p : [p[1], p[0]]; };
+  var arm = function (tip, base, half) { return poly([m(tip), m([base, 16 - half]), m([base, 16 + half])], 0.8); };
+  return { prims: [capsule(m([16, 5.0]), m([16, 27.0]), 2.0), capsule(m([16, 16]), m([9.6, 16]), 2.0), capsule(m([16, 16]), m([22.4, 16]), 2.0),
+    arm([6.0, 16], 9.8, 2.8), arm([26.0, 16], 22.2, 2.8)] };
+}
+
+function glowRing() { return { prims: [ring([16, 16], 7.0, 3.0)] }; }
+
+var ROLES = [
+  { name: 'Arrow', zh: '正常选择', hot: arrowHot, glow: [15, 14.5, 12.5, .30], groups: [arrowGroup(1)] },
+  { name: 'Help', zh: '帮助选择', hot: arrowHot, glow: [16, 16, 13, .26],
+    groups: [arrowGroup(0.84), { prims: [disc([24.5, 24.5], 6.3)], top: '<text x="24.5" y="24.4" text-anchor="middle" dominant-baseline="central" font-family="Segoe UI,Arial,sans-serif" font-weight="700" font-size="9.4" fill="' + INK + '">?</text>' }] },
+  { name: 'AppStarting', zh: '后台运行', hot: arrowHot, glow: null, groups: [arrowGroup(0.80), spinnerGroup([25, 25], 4.3)] },
+  { name: 'Wait', zh: '忙碌', hot: [16, 16], glow: null, groups: [spinnerGroup([16, 16], 9.2)] },
+  { name: 'Crosshair', zh: '精确选择', hot: [16, 16], glow: [16, 16, 11, .26], groups: [{ prims: [ring([16, 16], 7.8, 2.2), capsule([16, 1.5], [16, 6.8], 2.2), capsule([16, 25.2], [16, 30.5], 2.2), capsule([1.5, 16], [6.8, 16], 2.2), capsule([25.2, 16], [30.5, 16], 2.2)] }] },
+  { name: 'IBeam', zh: '文本选择', hot: [16, 16], glow: [16, 16, 11, .24], groups: [{ prims: [capsule([16, 5.5], [16, 26.5], 2.8), capsule([9.5, 5.5], [22.5, 5.5], 2.8), capsule([9.5, 26.5], [22.5, 26.5], 2.8)] }] },
+  { name: 'NWPen', zh: '手写', hot: apex(DROP.pts, DROP.radii, 0), glow: [15.5, 15.5, 10.5, .28], groups: [{ prims: [poly(DROP.pts, DROP.radii)] }] },
+  { name: 'No', zh: '不可用', hot: [16, 16], glow: [16, 16, 13, .24],
+    groups: [{ prims: [ring([16, 16], 10, 2.6), capsule([9.2, 9.2], [22.8, 22.8], 2.6)] }] },
+  { name: 'SizeNS', zh: '垂直调整', hot: [16, 16], glow: [16, 16, 10, .24], groups: [sizeGroup(90, SZ)] },
+  { name: 'SizeWE', zh: '水平调整', hot: [16, 16], glow: [16, 16, 10, .24], groups: [sizeGroup(0, SZ)] },
+  { name: 'SizeNWSE', zh: '对角调整 ↘', hot: [16, 16], glow: [16, 16, 10, .24], groups: [sizeGroup(45, SZ)] },
+  { name: 'SizeNESW', zh: '对角调整 ↙', hot: [16, 16], glow: [16, 16, 10, .24], groups: [sizeGroup(135, SZ)] },
+  { name: 'SizeAll', zh: '移动', hot: [16, 16], glow: [16, 16, 12, .24],
+    groups: [sizeAllGroup()] },
+  { name: 'UpArrow', zh: '候选', hot: apex(UP.pts, UP.r, 0), glow: [16, 17, 12.5, .28], groups: [{ prims: [poly(UP.pts, UP.r)] }] },
+  { name: 'Hand', zh: '链接选择', hot: HAND_HOT, glow: [16.5, 17.5, 13, .26], groups: [handGroup(1)] },
+  { name: 'Person', zh: '人物选择', hot: [11.1, 2.6], glow: [18, 17, 13, .24], groups: [handGroup(0.70, -1.0, -0.6), personBadge()] },
+  { name: 'Pin', zh: '图钉', hot: [11.1, 2.6], glow: [18, 17, 13, .24], groups: [handGroup(0.70, -1.0, -0.6), pinBadge()] },
+  { name: 'ColResize', zh: '分栏拖动', hot: [16, 16], glow: [16, 16, 11, .26], groups: [splitGroup(true)] },
+  { name: 'RowResize', zh: '分行拖动', hot: [16, 16], glow: [16, 16, 11, .26], groups: [splitGroup(false)] }
+];
+
+var DEFS = '<defs>' +
+  '<linearGradient id="ac-bg" gradientUnits="userSpaceOnUse" x1="0" y1="4" x2="0" y2="28"><stop offset="0" stop-color="' + BODY + '"/><stop offset="1" stop-color="' + BODY2 + '"/></linearGradient>' +
+  '<radialGradient id="ac-gl"><stop offset="0" stop-color="' + GLOW + '" stop-opacity="1"/><stop offset=".2" stop-color="' + GLOW + '" stop-opacity=".86"/><stop offset=".333" stop-color="' + GLOW + '" stop-opacity=".65"/><stop offset=".467" stop-color="' + GLOW + '" stop-opacity=".43"/><stop offset=".567" stop-color="' + GLOW + '" stop-opacity=".29"/><stop offset=".667" stop-color="' + GLOW + '" stop-opacity=".18"/><stop offset=".867" stop-color="' + GLOW + '" stop-opacity=".06"/><stop offset="1" stop-color="' + GLOW + '" stop-opacity="0"/></radialGradient>' +
+  '<radialGradient id="ac-gd"><stop offset="0" stop-color="#6FEBD8" stop-opacity="1"/><stop offset=".3" stop-color="#3FD6C0" stop-opacity=".96"/><stop offset=".6" stop-color="#3FD6C0" stop-opacity=".4"/><stop offset="1" stop-color="#3FD6C0" stop-opacity="0"/></radialGradient>' +
+  '<radialGradient id="ac-gr" gradientUnits="userSpaceOnUse" cx="16" cy="16" r="16"><stop offset="0" stop-color="#3FD6C0" stop-opacity="0"/><stop offset=".26" stop-color="#3FD6C0" stop-opacity="0"/><stop offset=".56" stop-color="#3FD6C0" stop-opacity="1"/><stop offset=".78" stop-color="#3FD6C0" stop-opacity=".38"/><stop offset="1" stop-color="#3FD6C0" stop-opacity="0"/></radialGradient>' +
+  '<filter id="ac-sh" filterUnits="userSpaceOnUse" x="0" y="0" width="32" height="32"><feDropShadow dx="0.4" dy="1" stdDeviation="0.9" flood-color="#12141C" flood-opacity=".3"/></filter>' +
+  '</defs>';
+
+function svg(role, size, animated, withHot) {
+  var out = '<svg xmlns="http://www.w3.org/2000/svg" width="' + size + '" height="' + size + '" viewBox="0 0 32 32">' + DEFS, g = role.glow, i, j;
+  if (g) {
+    out += '<circle' + (animated ? ' class="glow"' : ' opacity="' + f(0.05 + g[3] * 0.6) + '"') + ' cx="' + g[0] + '" cy="' + g[1] + '" r="' + (role.ringGlow ? 16 : f(g[2] * 1.5)) + '" fill="' + (role.ringGlow ? 'url(#ac-gr)' : 'url(#ac-gl)') + '" style="transform-origin:' + g[0] + 'px ' + g[1] + 'px;--amax:' + g[3] + '"/>';
+  }
+  out += '<g filter="url(#ac-sh)">';
+  for (i = 0; i < role.groups.length; i++) {
+    var grp = role.groups[i];
+    if (grp.under) out += grp.under;
+    for (j = 0; j < 2; j++) {
+      for (var k = 0; k < grp.prims.length; k++) {
+        var p = grp.prims[k], s = j ? p.body : p.ink;
+        if (animated && p.spin) s = '<g class="spin" style="transform-origin:' + p.spin[0] + 'px ' + p.spin[1] + 'px">' + s + '</g>';
+        out += s;
+      }
+    }
+    if (grp.top) out += grp.top;
+  }
+  out += '</g>';
+  if (role.origin) {
+    if (role.originRing) out += '<circle cx="' + role.hot[0] + '" cy="' + role.hot[1] + '" r="1.55" fill="' + INK + '"/>';
+    out += '<circle' + (animated ? ' class="pulse"' : ' opacity=".85"') + ' cx="' + role.hot[0] + '" cy="' + role.hot[1] + '" r="3.6" fill="url(#ac-gd)" style="transform-origin:' + role.hot[0] + 'px ' + role.hot[1] + 'px"/>';
+  }
+  if (withHot) {
+    out += '<g class="hot"><circle cx="' + role.hot[0] + '" cy="' + role.hot[1] + '" r="1.3" fill="none" stroke="#FF3C8C" stroke-width=".35"/><circle cx="' + role.hot[0] + '" cy="' + role.hot[1] + '" r=".3" fill="#FF3C8C"/></g>';
+  }
+  return out + '</svg>';
+}
+
+
+var CURSOR_SVG = {}, CURSOR_HOT = {}, CURSOR_ORDER = [];
+ROLES.forEach(function (r) {
+  CURSOR_ORDER.push(r.name);
+  CURSOR_HOT[r.name] = r.hot;
+  CURSOR_SVG[r.name] = svg(r, 44, true, false).replace(DEFS, '');
+});
+return { CURSOR_SVG: CURSOR_SVG, CURSOR_HOT: CURSOR_HOT, CURSOR_ORDER: CURSOR_ORDER, DEFS: DEFS };
+})();
+
+  var AC_DEFS_INNER = AgentCursorGeom.DEFS.replace(/^\s*<defs>/, '').replace(/<\/defs>\s*$/, '');
+  var wdefsEl = els.glow ? els.glow.querySelector('.wdefs defs') : null;
+  if (wdefsEl) wdefsEl.insertAdjacentHTML('beforeend', AC_DEFS_INNER);
+
+  var CURSOR_SIZE = 44;
+  var CURSOR_ALIAS = {
+    default: 'Arrow', arrow: 'Arrow', normal: 'Arrow',
+    pointer: 'Hand', link: 'Hand', hand: 'Hand',
+    text: 'IBeam', ibeam: 'IBeam', input: 'IBeam', edit: 'IBeam',
+    wait: 'Wait', busy: 'Wait', loading: 'Wait',
+    progress: 'AppStarting', appstarting: 'AppStarting',
+    crosshair: 'Crosshair', precision: 'Crosshair', aim: 'Crosshair',
+    help: 'Help', question: 'Help',
+    no: 'No', notallowed: 'No', disabled: 'No', forbidden: 'No',
+    pen: 'NWPen', nwpen: 'NWPen', write: 'NWPen',
+    uparrow: 'UpArrow', candidate: 'UpArrow',
+    person: 'Person', user: 'Person', pin: 'Pin',
+    grab: 'SizeAll', grabbing: 'SizeAll', sizeall: 'SizeAll', move: 'SizeAll',
+    sizewe: 'SizeWE', sizens: 'SizeNS', sizenwse: 'SizeNWSE', sizenesw: 'SizeNESW',
+    ewresize: 'SizeWE', nsresize: 'SizeNS', nwseresize: 'SizeNWSE', neswresize: 'SizeNESW',
+    colresize: 'ColResize', rowresize: 'RowResize'
+  };
+  function resolveCursorRole(raw) {
+    if (!raw || typeof raw !== 'string') return null;
+    var s = raw.trim();
+    if (!s) return null;
+    if (AgentCursorGeom.CURSOR_SVG[s]) return s;
+    var low = s.toLowerCase().replace(/[\s_\-]+/g, '');
+    if (CURSOR_ALIAS[low]) return CURSOR_ALIAS[low];
+    for (var i = 0; i < AgentCursorGeom.CURSOR_ORDER.length; i++) {
+      var nm = AgentCursorGeom.CURSOR_ORDER[i];
+      if (nm.toLowerCase() === low) return nm;
+    }
+    return null;
+  }
+  function pickCursorRoleFor(ev) {
+    var explicit = resolveCursorRole(ev && ev.cursor);
+    if (explicit) return explicit;
+    var kind = (ev && ev.kind) || '';
+    var role = String((ev && ev.targetRole) || '').toLowerCase();
+    if (kind === 'type' || kind === 'key') return 'IBeam';
+    if (kind === 'wait') return 'Wait';
+    if (kind === 'drag') return 'SizeAll';
+    if (kind === 'grounding') return 'Crosshair';
+    if (kind === 'observe' || kind === 'screenshot') return 'Arrow';
+    if (role.indexOf('link') >= 0 || role.indexOf('hyperlink') >= 0) return 'Hand';
+    if (role.indexOf('text') >= 0 || role.indexOf('edit') >= 0 || role.indexOf('document') >= 0) return 'IBeam';
+    if (role.indexOf('thumb') >= 0 || role.indexOf('separator') >= 0 || role.indexOf('split') >= 0) return 'ColResize';
+    return 'Arrow';
+  }
+  var cursorRoleName = '';
+  function setCursorRole(name) {
+    name = resolveCursorRole(name) || 'Arrow';
+    if (name === cursorRoleName && els.plane.childNodes.length) return;
+    cursorRoleName = name;
+    var hot = AgentCursorGeom.CURSOR_HOT[name] || [16, 16];
+    var k = CURSOR_SIZE / 32;
+    els.plane.style.left = (-Math.round(hot[0] * k * 10) / 10) + 'px';
+    els.plane.style.top = (-Math.round(hot[1] * k * 10) / 10) + 'px';
+    els.plane.innerHTML = AgentCursorGeom.CURSOR_SVG[name];
+  }
+
+  function showPlane(on) { els.plane.style.opacity = (on && hasPt && layers.plane) ? 1 : 0; }
+  function showSym(kind, tone, target) {
+    var e = target || els.sym;
+    if (!layers.sym) { e.classList.remove('is-on'); return; }
+    e.innerHTML = tileSVG(kind);
+    e.dataset.tone = tone || 'primary';
+    e.classList.add('is-on');
+  }
+  function showMark(kind, isStatic) {
+    if (!layers.mark || kind === 'grounding') { els.mark.innerHTML = ''; return; }
+    var m = els.mark;
+    m.innerHTML = markSVG(kind);
+    m.dataset.tone = 'primary';
+    m.classList.toggle('is-static', !!isStatic);
+    m.style.left = (last.x - 16) + 'px'; m.style.top = (last.y - 16) + 'px';
+  }
+  function setLine(a, b) {
+    els.trackLine.setAttribute('x1', a.x); els.trackLine.setAttribute('y1', a.y);
+    els.trackLine.setAttribute('x2', b.x); els.trackLine.setAttribute('y2', b.y);
+  }
+  function placeTrackEnds(a, b) {
+    els.trackStart.setAttribute('cx', a.x); els.trackStart.setAttribute('cy', a.y);
+    els.trackEnd.setAttribute('x', b.x - 4); els.trackEnd.setAttribute('y', b.y - 4);
+  }
+  function showTrail(a, b, isStatic) {
+    if (!layers.track) return;
+    setLine(a, b); placeTrackEnds(a, b);
+    els.trackLine.style.opacity = 1; els.trackStart.style.opacity = 1; els.trackEnd.style.opacity = 0;
+    if (isStatic) return;
+    later(function () { els.trackLine.style.opacity = 0; els.trackStart.style.opacity = 0; }, 380);
+  }
+  function showTrack(a, b) {
+    if (!layers.track) return;
+    setLine(a, b); placeTrackEnds(a, b);
+    els.trackLine.style.opacity = 1; els.trackStart.style.opacity = 1; els.trackEnd.style.opacity = 1;
+  }
+  function showHover(r) {
+    if (!layers.hover) return;
+    els.hover.style.left = r.left + 'px'; els.hover.style.top = r.top + 'px';
+    els.hover.style.width = (r.width + 6) + 'px'; els.hover.style.height = (r.height + 6) + 'px';
+    els.hover.innerHTML = hoverSVG(Math.round(r.width + 6), Math.round(r.height + 6));
+    els.hover.style.display = 'block';
+  }
+  function showSel(r) {
+    if (!layers.sel) return;
+    els.sel.style.left = r.left + 'px'; els.sel.style.top = r.top + 'px';
+    els.sel.style.width = r.width + 'px'; els.sel.style.height = r.height + 'px';
+    els.sel.innerHTML = selSVG(Math.round(r.width), Math.round(r.height));
+    els.sel.style.display = 'block';
+  }
+  function showBatch(index, total, sum) {
+    if (!layers.batch || !total) { els.batch.style.display = 'none'; return; }
+    els.batch.style.display = 'block';
+    tweenNumber(els.batchNum, index, pad2, 220);
+    els.batchTotal.textContent = pad2(total);
+    if (els.batchSegs.childNodes.length !== total) {
+      els.batchSegs.innerHTML = '';
+      for (var i = 0; i < total; i++) els.batchSegs.appendChild(el('i'));
+    }
+    $$('i', els.batchSegs).forEach(function (seg, i) { seg.className = i < index ? 'lit' : (i === index && index < total ? 'cur' : ''); });
+    els.batchSum.textContent = sum
+      ? (sum.stopped ? '中断 · 成功 ' + sum.applied + '/' + total : '完成 ' + sum.applied + '/' + total + (sum.elapsedMs ? ' · ' + (sum.elapsedMs / 1000).toFixed(1) + ' s' : ''))
+      : '';
+  }
+  function showYield(mode) { els.yieldCard.dataset.mode = layers.yieldcard ? mode : ''; }
+  function showSysptr(pt, instant) {
+    if (!layers.sysptr) return;
+    if (instant) els.sysptr.style.transition = 'none';
+    els.sysptr.style.transform = 'translate(' + (pt.x - 3) + 'px,' + (pt.y - 2) + 'px)';
+    els.sysptr.style.opacity = 1;
+    if (instant) { void els.sysptr.offsetWidth; els.sysptr.style.transition = ''; }
+  }
+  function sysPoint() {
+    if (hasPt) return { x: last.x, y: last.y };
+    return { x: Math.round(window.innerWidth / 2), y: Math.round(window.innerHeight / 2) };
+  }
+  /* 辉光环与瞬时动作图层分离：辉光环由 startGlowRing/stopGlowRing 独占生命周期，
+     只在 agent 首次操作时点亮，一直持续到 prism-done（session.end）或急停/取消/断开，空闲思考不熄灭。 */
+  var ringActive = false, ringOutTimer = null, ringStageTimers = [];
+  var glowRect = { x: 0, y: 0, w: window.innerWidth, h: window.innerHeight };
+  var glowRectPinned = false;
+  function normRingRect(r, vw, vh) {
+    var w = Math.max(120, Math.min(vw, Number(r && r.w) || vw));
+    var h = Math.max(120, Math.min(vh, Number(r && r.h) || vh));
+    var x = Math.max(0, Math.min(vw - w, Number(r && r.x) || 0));
+    var y = Math.max(0, Math.min(vh - h, Number(r && r.y) || 0));
+    return { x: Math.round(x), y: Math.round(y), w: Math.round(w), h: Math.round(h) };
+  }
+  /* 波浪分层参数：3 层不同波长/振幅/流速叠加成真实海浪干涉感；前层带细水光描边。 */
+  var WAVE_LAYERS = [
+    { period: 920, base: .56, amp: .22, dur: 11.5, ph: 0.0, op: 'wv-0', cw: 0, ca: 0 },
+    { period: 680, base: .47, amp: .20, dur: 8.4, ph: 2.1, op: 'wv-1', cw: 28, ca: 0.28 },
+    { period: 520, base: .37, amp: .17, dur: 6.2, ph: 4.0, op: 'wv-2', cw: 36, ca: 0.48 }
+  ];
+  var waveSig = '';
+  function wavePaths(edge, len, thick, cfg) {
+    var step = cfg.period / 48;
+    var pts = [];
+    for (var s = 0; s <= len + 0.001; s += step) {
+      var sc = Math.min(s, len);
+      var u = 2 * Math.PI * sc / cfg.period;
+      var h = (cfg.base + cfg.amp * Math.sin(u + cfg.ph) + cfg.amp * 0.4 * Math.sin(2 * u + cfg.ph * 1.6 + 1.1)) * thick;
+      if (h < 6) h = 6;
+      if (edge === 'b') pts.push([sc, thick - h]);
+      else if (edge === 't') pts.push([sc, h]);
+      else if (edge === 'l') pts.push([h, sc]);
+      else pts.push([thick - h, sc]);
+    }
+    var isB = edge === 'b', isT = edge === 't', isL = edge === 'l';
+    var baseX = isL ? '0' : (edge === 'r' ? thick.toFixed(1) : null);
+    var baseY = isB ? thick.toFixed(1) : (isT ? '0' : null);
+    var d = 'M' + (baseX !== null ? baseX : pts[0][0].toFixed(1)) + ',' + (baseY !== null ? baseY : pts[0][1].toFixed(1));
+    var r = '';
+    for (var i = 0; i < pts.length; i++) {
+      var x = pts[i][0], y = pts[i][1];
+      d += 'L' + x.toFixed(1) + ',' + y.toFixed(1);
+      if (cfg.cw > 0) {
+        var ox = x, oy = y;
+        if (isB) oy -= cfg.cw; else if (isT) oy += cfg.cw; else if (isL) ox += cfg.cw; else ox -= cfg.cw;
+        r = 'L' + ox.toFixed(1) + ',' + oy.toFixed(1) + r;
+      }
+    }
+    d += 'L' + (baseX !== null ? baseX : len.toFixed(1)) + ',' + (baseY !== null ? baseY : len.toFixed(1)) + 'Z';
+    var crest = '';
+    if (cfg.cw > 0) crest = d.slice(0, d.length - ('L' + (baseX !== null ? baseX : len.toFixed(1)) + ',' + (baseY !== null ? baseY : len.toFixed(1)) + 'Z').length) + 'L' + (isL ? '0' : (edge === 'r' ? thick.toFixed(1) : len.toFixed(1))) + ',' + (isB ? thick.toFixed(1) : (isT ? '0' : len.toFixed(1))) + 'Z';
+    // 用更直接的闭合点拼接 crest（内外两条曲线闭环，不带水体底边）
+    if (cfg.cw > 0) {
+      var c = '';
+      for (var k = 0; k < pts.length; k++) {
+        var x0 = pts[k][0], y0 = pts[k][1], ox0 = x0, oy0 = y0;
+        if (isB) oy0 -= cfg.cw; else if (isT) oy0 += cfg.cw; else if (isL) ox0 += cfg.cw; else ox0 -= cfg.cw;
+        c += (k === 0 ? 'M' : 'L') + x0.toFixed(1) + ',' + y0.toFixed(1);
+      }
+      for (var m = pts.length - 1; m >= 0; m--) {
+        var x1 = pts[m][0], y1 = pts[m][1];
+        if (isB) y1 -= cfg.cw; else if (isT) y1 += cfg.cw; else if (isL) x1 += cfg.cw; else x1 -= cfg.cw;
+        c += 'L' + x1.toFixed(1) + ',' + y1.toFixed(1);
+      }
+      crest = c + 'Z';
+    }
+    return { body: d, crest: crest };
+  }
+  function buildWaves(force) {
+    var W = glowRect.w, H = glowRect.h;
+    var thick = Math.round(parseFloat(getComputedStyle(els.glow).getPropertyValue('--gb-h')) || 152);
+    var sig = W + 'x' + H + '@' + thick + '@' + CONF.strength;
+    if (!force && sig === waveSig) return;
+    waveSig = sig;
+    // userSpaceOnUse 渐变：亮度按距屏幕真实像素距离衰减，波谷也有饱满水体
+    var gb = document.getElementById('wg-b'); if (gb) { gb.setAttribute('x1', '0'); gb.setAttribute('y1', String(thick)); gb.setAttribute('x2', '0'); gb.setAttribute('y2', String(-thick * 0.25)); }
+    var gt = document.getElementById('wg-t'); if (gt) { gt.setAttribute('x1', '0'); gt.setAttribute('y1', '0'); gt.setAttribute('x2', '0'); gt.setAttribute('y2', String(thick * 1.25)); }
+    var gl = document.getElementById('wg-l'); if (gl) { gl.setAttribute('x1', '0'); gl.setAttribute('y1', '0'); gl.setAttribute('x2', String(thick * 1.25)); gl.setAttribute('y2', '0'); }
+    var gr = document.getElementById('wg-r'); if (gr) { gr.setAttribute('x1', String(thick)); gr.setAttribute('y1', '0'); gr.setAttribute('x2', String(-thick * 0.25)); gr.setAttribute('y2', '0'); }
+
+    $$('.wedge', els.glow).forEach(function (wedge) {
+      var edge = wedge.getAttribute('data-edge');
+      var host = $('.w-rise', wedge);
+      var vertical = edge === 'l' || edge === 'r';
+      var along = vertical ? H : W;
+      host.innerHTML = '';
+      WAVE_LAYERS.forEach(function (cfg, li) {
+        var period = Math.round(cfg.period);
+        var total = Math.ceil(along + period * 2);
+        var svgNS = 'http://www.w3.org/2000/svg';
+        var svg = document.createElementNS(svgNS, 'svg');
+        svg.setAttribute('class', 'wwave ' + cfg.op + (vertical ? ' v-rise' : (edge === 'b' ? (li === 0 ? ' h-drift-r' : ' h-drift-l') : (li === 0 ? ' h-drift-l' : ' h-drift-r'))));
+        svg.style.setProperty('--wp', period + 'px');
+        svg.style.setProperty('--wd', cfg.dur + 's');
+        if (vertical) {
+          svg.style.left = '0px'; svg.style.top = (-period) + 'px';
+          svg.style.width = thick + 'px'; svg.style.height = total + 'px';
+        } else {
+          svg.style.top = '0px'; svg.style.left = (-period) + 'px';
+          svg.style.width = total + 'px'; svg.style.height = thick + 'px';
+        }
+        var pd = wavePaths(edge, total, thick, cfg);
+        var body = document.createElementNS(svgNS, 'path');
+        body.setAttribute('d', pd.body);
+        body.setAttribute('fill', 'url(#wg-' + edge + ')');
+        svg.appendChild(body);
+        if (pd.crest) {
+          var cr = document.createElementNS(svgNS, 'path');
+          cr.setAttribute('d', pd.crest);
+          cr.setAttribute('fill', 'rgba(201,174,147,' + cfg.ca + ')');
+          svg.appendChild(cr);
+        }
+        host.appendChild(svg);
+      });
+    });
+  }
+  /* 第一版固定主屏全幅（rect 缺省）；接口保留按显示器矩形驱动，供后续多显示器逐屏实例复用。 */
+  function layoutRing(r, pin) {
+    glowRect = normRingRect(r || { x: 0, y: 0, w: window.innerWidth, h: window.innerHeight }, window.innerWidth, window.innerHeight);
+    if (pin !== undefined) glowRectPinned = !!pin;
+    els.glow.style.left = glowRect.x + 'px';
+    els.glow.style.top = glowRect.y + 'px';
+    els.glow.style.width = glowRect.w + 'px';
+    els.glow.style.height = glowRect.h + 'px';
+    buildWaves(true);
+  }
+  function clearRingStageTimers() {
+    ringStageTimers.forEach(clearTimeout);
+    ringStageTimers = [];
+  }
+  function ringLater(fn, ms) {
+    var id = setTimeout(fn, ms);
+    ringStageTimers.push(id);
+    return id;
+  }
+  function setGlowTone(tone) {
+    curTone = tone || 'primary';
+    var key = glowMode === 'state' ? curTone : glowMode;
+    els.glow.style.setProperty('--glow-rgb', RGB[key] || RGB.primary);
+  }
+  function startGlowRing() {
+    showOverlay(true);
+    if (ringActive) return;
+    ringActive = true;
+    setGlowTone('primary');
+    if (ringOutTimer) { clearTimeout(ringOutTimer); ringOutTimer = null; }
+    clearRingStageTimers();
+    els.glow.classList.remove('is-out', 'is-breath');
+    els.glow.classList.remove('is-off');
+    els.glow.dataset.stage = '0';
+    if (document.documentElement.classList.contains('is-still')) {
+      els.glow.dataset.stage = '4';
+      if (breath) els.glow.classList.add('is-breath');
+      return;
+    }
+    void els.glow.offsetWidth;
+    els.glow.dataset.stage = '1';
+    ringLater(function () { if (ringActive) els.glow.dataset.stage = '2'; }, 380);
+    ringLater(function () { if (ringActive) els.glow.dataset.stage = '3'; }, 1060);
+    ringLater(function () { if (ringActive) { els.glow.dataset.stage = '4'; if (breath) els.glow.classList.add('is-breath'); } }, 1720);
+  }
+  function stopGlowRing(instant) {
+    ringActive = false;
+    clearRingStageTimers();
+    els.glow.classList.remove('is-breath');
+    if (instant || document.documentElement.classList.contains('is-still')) {
+      if (ringOutTimer) { clearTimeout(ringOutTimer); ringOutTimer = null; }
+      els.glow.classList.remove('is-out');
+      els.glow.dataset.stage = '0';
+      els.glow.classList.add('is-off');
+      return;
+    }
+    els.glow.classList.add('is-out');
+    ringOutTimer = setTimeout(function () {
+      ringOutTimer = null;
+      if (ringActive) return;
+      els.glow.dataset.stage = '0';
+      els.glow.classList.remove('is-out');
+      els.glow.classList.add('is-off');
+    }, 560);
+  }
+  function setPlate(text) {
+    var on = !!text && layers.plate;
+    els.plate.classList.toggle('is-off', !on);
+    if (!text) return;
+    var dots = /……$/.test(text);
+    els.plateCap.innerHTML = plateCapsuleSVG(text.replace(/……$/, ''), dots);
+    els.plateCap.dataset.tone = curTone;
+  }
+  function showTelemetry(on) { els.telemetry.style.display = (on && layers.telemetry) ? 'block' : 'none'; }
+  function showWinhl(win) {
+    // 后台（background）步骤不显示窗口框：只在前台指针/语义步骤显示。
+    if (!win || !layers.winhl || ENG.mode === 'background') { els.winhl.style.display = 'none'; return; }
+    // 严格贴合事件里的 window 矩形（DIP，DWM 可见边界）；不额外外扩。
+    els.winhl.style.left = win.x + 'px'; els.winhl.style.top = win.y + 'px';
+    els.winhl.style.width = win.w + 'px'; els.winhl.style.height = win.h + 'px';
+    els.winhl.style.display = 'block';
+  }
+  function showScan(win) {
+    if (!layers.scan || !win) { els.scan.style.display = 'none'; return; }
+    els.scan.style.left = win.x + 'px'; els.scan.style.top = win.y + 'px';
+    els.scan.style.width = win.w + 'px'; els.scan.style.height = win.h + 'px';
+    els.scan.style.setProperty('--glow-rgb', RGB[curTone] || RGB.primary);
+    els.scan.style.display = 'block';
+  }
+  function showShot(win) {
+    if (!layers.shot || !win) { els.shot.style.display = 'none'; return; }
+    els.shot.style.left = win.x + 'px'; els.shot.style.top = win.y + 'px';
+    els.shot.style.width = win.w + 'px'; els.shot.style.height = win.h + 'px';
+    els.shot.style.setProperty('--diag', Math.ceil(Math.sqrt(win.w * win.w + win.h * win.h)) + 'px');
+    els.shot.style.setProperty('--glow-rgb', RGB[curTone] || RGB.primary);
+    els.shot.style.display = 'block';
+  }
+  function hideAction() {
+    els.sym.classList.remove('is-on'); els.sym2.classList.remove('is-on');
+    els.mark.innerHTML = '';
+    els.trackLine.style.opacity = 0; els.trackStart.style.opacity = 0; els.trackEnd.style.opacity = 0;
+    els.hover.style.display = 'none'; els.sel.style.display = 'none';
+    els.scan.style.display = 'none'; els.shot.style.display = 'none';
+  }
+  function hideAll() {
+    hideAction();
+    els.plane.style.opacity = 0;
+    els.yieldCard.dataset.mode = ''; els.batch.style.display = 'none';
+    els.sysptr.style.opacity = 0;
+    els.winhl.style.display = 'none';
+  }
+
+  /* ── 遥测 HUD：字段来自会话事件 ── */
+  var hud = { title: null, mode: null, dpi: null, elapsed: null, verified: null, stable: null, changed: null, step: null };
+  function setHud(o) {
+    for (var k in o) { if (o[k] !== undefined) hud[k] = o[k]; }
+    hud.step = ENG.stepSeq || null;
+    renderHud();
+  }
+  var hudCells = null;
+  function buildHud() {
+    els.telemetry.innerHTML = '<div class="hud__title">遥测</div>';
+    hudCells = {};
+    ['窗口', '模式', '耗时', '校验', '变化', '步序'].forEach(function (k) {
+      var row = el('div', 'hud__row');
+      row.appendChild(el('span', '', k));
+      var v = el('span');
+      row.appendChild(v);
+      els.telemetry.appendChild(row);
+      hudCells[k] = v;
+    });
+  }
+  function setCell(k, text) { if (hudCells[k].textContent !== text) hudCells[k].textContent = text; }
+  /* 数字读数按帧补间：只改变化的那个节点，用 requestAnimationFrame 走到新值，不整块重排 */
+  function tweenNumber(node, to, fmt, dur) {
+    var from = node._v == null ? to : node._v;
+    if (node._raf) { cancelAnimationFrame(node._raf); node._raf = 0; }
+    if (from === to || document.documentElement.classList.contains('is-still')) { node._v = to; node.textContent = fmt(to); return; }
+    var t0 = performance.now();
+    (function step(now) {
+      var p = Math.min(1, (now - t0) / dur), e = 1 - Math.pow(1 - p, 3);
+      var v = Math.round(from + (to - from) * e);
+      node._v = v; node.textContent = fmt(v);
+      node._raf = p < 1 ? requestAnimationFrame(step) : 0;
+    })(t0);
+  }
+  function renderHud() {
+    if (!hudCells) buildHud();
+    setCell('窗口', hud.title ? String(hud.title).slice(0, 80) : '—');
+    setCell('模式', (hud.mode === 'background' ? '后台' : hud.mode === 'pointer' ? '前台' : '—') + (hud.dpi ? ' · ' + Math.round(hud.dpi * 100) + '%' : ''));
+    if (hud.elapsed != null) tweenNumber(hudCells['耗时'], hud.elapsed, function (v) { return v + ' ms'; }, 360);
+    else setCell('耗时', '—');
+    setCell('校验', hud.verified ? (hud.verified === 'full' ? '完整校验' : '轻量校验') + (hud.stable === true ? ' · 已判稳' : hud.stable === false ? ' · 未判稳' : '') : '—');
+    setCell('变化', hud.changed == null ? '—' : (hud.changed ? '界面有变化' : '界面无变化'));
+    setCell('步序', hud.step ? '第 ' + hud.step + ' 步' : '—');
+  }
+
+  /* ── 尺寸标注（内部调试图层，默认关闭） ── */
+  var ANNOT = [
+    ['glow', '辉光边框 · 线 + 向内柔光'],
+    ['plate', '状态头 · Prism 大字 + 自适应胶囊'],
+    ['telemetry', '遥测 HUD'],
+    ['batch', '批量 HUD'],
+    ['yieldCard', '让出与归还卡'],
+    ['winhl', '目标窗口边缘框'],
+    ['scan', '元素树扫描线'],
+    ['shot', '截图辉光'],
+    ['plane', 'Agent 光标'],
+    ['sym', '符号块'],
+    ['mark', '落点'],
+    ['track', '拖动轨迹'],
+    ['hover', '悬停命中'],
+    ['sel', '选区'],
+    ['sysptr', '系统指针']
+  ];
+  function visible(e) {
+    var cs = getComputedStyle(e);
+    if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0) return false;
+    var r = e.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  }
+  function layoutAnnot() {
+    var a = els.annot;
+    a.classList.toggle('is-on', layers.annot);
+    a.innerHTML = '';
+    if (!layers.annot) return;
+    var W = window.innerWidth, H = window.innerHeight;
+    ANNOT.forEach(function (item) {
+      var key = item[0], r;
+      if (key === 'glow') {
+        if (els.glow.classList.contains('is-off')) return;
+        r = { left: 3, top: 3, width: W - 6, height: H - 6 };
+      } else if (key === 'track') {
+        if (!layers.track || els.trackLine.style.opacity === '0') return;
+        var x1 = +els.trackLine.getAttribute('x1'), y1 = +els.trackLine.getAttribute('y1'), x2 = +els.trackLine.getAttribute('x2'), y2 = +els.trackLine.getAttribute('y2');
+        r = { left: Math.min(x1, x2) - 8, top: Math.min(y1, y2) - 8, width: Math.abs(x2 - x1) + 16, height: Math.abs(y2 - y1) + 16 };
+      } else if (key === 'mark') {
+        if (!els.mark.firstChild) return;
+        r = { left: last.x - 14, top: last.y - 14, width: 28, height: 28 };
+      } else {
+        var e = els[key];
+        if (!e || !visible(e)) return;
+        r = e.getBoundingClientRect();
+      }
+      var bx = el('div', 'annot__box');
+      bx.style.left = r.left + 'px'; bx.style.top = r.top + 'px';
+      bx.style.width = r.width + 'px'; bx.style.height = r.height + 'px';
+      a.appendChild(bx);
+      var tag = el('div', 'annot__tag', item[1]);
+      var tx = Math.max(4, Math.min(r.left, W - 260)), ty = r.top - 20;
+      if (item[2] === 'mid') { tx = 12; ty = Math.round(H / 2); }
+      else if (ty < 4) ty = r.top + 4;
+      tag.style.left = tx + 'px'; tag.style.top = ty + 'px';
+      a.appendChild(tag);
+    });
+  }
+
+  /* ── 引擎辅助 ── */
+  function engineStatus(label) { curStatus = label || curStatus; }
+  function note(msg) { lastNote = msg || ''; }
+
+  /* 动作动画最短可见时长（ms）：后台步骤很快结束时，也保证扫描线/截图辉光/符号至少完整播一帧，
+     不会被 step.applied 立刻 hideAction 掉（后台只隐藏窗口框，不隐藏动作动画）。 */
+  var MIN_SHOW_MS = { observe: 1150, screenshot: 1050, click: 560, double_click: 560, right_click: 560, drag: 460, type: 460, scroll: 460, grounding: 950, key: 360, move: 300, wait: 260 };
+
+  /* ───────── 事件引擎 ───────── */
+  var EVENTS = {
+    'session.start': 1, 'step.begin': 1, 'step.applied': 1, 'step.failed': 1, 'step.yielded': 1,
+    'batch.begin': 1, 'batch.step': 1, 'batch.end': 1, 'element.fallback': 1, 'esc.warn': 1,
+    'session.resume': 1, 'session.end': 1
+  };
+  /* 已知 kind 与右键变体正常处理；未知 kind 忽略并保留上一态 */
+  var KNOWN_KINDS = {
+    move: 1, click: 1, double_click: 1, right_click: 1, drag: 1, type: 1, scroll: 1,
+    grounding: 1, observe: 1, screenshot: 1, wait: 1, key: 1
+  };
+  var ENG = {
+    sessionId: null, turnId: null, turnNo: 0, stepSeq: 0, kind: null, mode: 'pointer',
+    lastStepAt: 0, seen: {}, open: false, tok: 0, actionAt: 0, actTok: 0,
+    frozen: false, takeover: false, disabled: false, batch: null,
+    escWarn: false, escAt: 0, forceNewTurn: false,
+    idleTimer: null, escTimer: null, win: null
+  };
+  function resetEngine() {
+    clearTimeout(ENG.idleTimer); clearTimeout(ENG.escTimer);
+    ENG.sessionId = null; ENG.turnId = null; ENG.turnNo = 0; ENG.stepSeq = 0; ENG.kind = null; ENG.mode = 'pointer';
+    ENG.lastStepAt = 0; ENG.seen = {}; ENG.open = false; ENG.tok = 0; ENG.actionAt = 0; ENG.actTok = 0;
+    ENG.frozen = ENG.takeover = ENG.disabled = false; ENG.batch = null;
+    ENG.escWarn = false; ENG.escAt = 0; ENG.forceNewTurn = false;
+    ENG.idleTimer = null; ENG.escTimer = null; ENG.win = null;
+  }
+
+  /* 不再有评审日志面板：只保留调试计数 */
+  function logEvent(ev) { if (!EVENTS[ev.event]) unknownEvents++; }
+
+  function feed(ev) {
+    if (!ev || typeof ev !== 'object') return;
+    logEvent(ev);
+    var name = ev.event;
+    if (!EVENTS[name]) { note('忽略未知事件：' + name); return; }
+    var now = performance.now();
+    switch (name) {
+      case 'session.start': onSessionStart(ev); break;
+      case 'step.begin': onStepBegin(ev, now); break;
+      case 'step.applied': onStepApplied(ev, now); break;
+      case 'step.failed': onStepFailed(ev, now); break;
+      case 'step.yielded': onStepYielded(ev); break;
+      case 'batch.begin': onBatchBegin(ev); break;
+      case 'batch.step': onBatchStep(ev); break;
+      case 'batch.end': onBatchEnd(ev); break;
+      case 'element.fallback': onFallback(ev); break;
+      case 'esc.warn': onEscWarn(ev); break;
+      case 'session.resume': onResume(ev); break;
+      case 'session.end': onSessionEnd(ev); break;
+    }
+    layoutAnnot();
+  }
+
+  function enterDefault(why) {
+    ENG.open = false;
+    hideAction();
+    showPlane(true);
+    setGlowTone('primary');
+    setPlate(ENG.batch && !ENG.batch.done ? batchText() : withDots(COPY.idle));
+    showWinhl(ENG.win);
+    showYield('');
+    els.sysptr.style.opacity = 0;
+    showTelemetry(true);
+  }
+
+  function onSessionStart(ev) {
+    resetEngine();
+    clearTimers();
+    hideAll();
+    hasPt = false; last = { x: 0, y: 0 }; prev = { x: 0, y: 0 };
+    place(last, true);
+    ENG.sessionId = ev.sessionId || null;
+    ENG.turnId = ev.turnId || null;
+    showOverlay(true);
+    startGlowRing();
+    hud = { title: null, mode: null, dpi: null, elapsed: null, verified: null, stable: null, changed: null, step: null };
+    renderHud();
+    enterDefault('会话开始');
+    engineStatus('待命');
+    note('会话开始' + (ev.backend ? ' · 后端 ' + ev.backend : ''));
+  }
+
+  function onStepBegin(ev, now) {
+    clearTimers();
+    var newTurn = false;
+    if (ev.turnId != null) {
+      if (ENG.turnId !== ev.turnId) { newTurn = ENG.turnId !== null; ENG.turnId = ev.turnId; }
+    } else if (now - ENG.lastStepAt > 2000) {
+      ENG.turnNo++; ENG.turnId = 'local-' + ENG.turnNo; newTurn = true;
+    }
+    if (ENG.forceNewTurn) { newTurn = true; ENG.forceNewTurn = false; }
+    ENG.lastStepAt = now;
+    var seq = ev.stepSeq != null ? ev.stepSeq : ENG.stepSeq + 1;
+    var key = ENG.turnId + '#' + seq;
+    if (ENG.seen[key]) { note('重复步骤 ' + key + '，按首次为准去重'); return; }
+    ENG.seen[key] = true;
+    if (ENG.open) note('上一步没有结束事件，按完成处理');
+    ENG.stepSeq = seq;
+    if (ENG.frozen || ENG.takeover || ENG.disabled) {
+      note('收到新步骤，视为已恢复');
+      ENG.frozen = ENG.takeover = ENG.disabled = false;
+      showYield('');
+    }
+    ENG.open = true;
+    ENG.actionAt = now;
+    /* 未知 kind 忽略并保留上一态 */
+    var rawKind = ev.kind || ENG.kind || 'observe';
+    var kind;
+    if (KNOWN_KINDS[rawKind]) { kind = rawKind; ENG.kind = rawKind; }
+    else { kind = ENG.kind || 'wait'; note('未知 kind 已忽略：' + rawKind + '，保留上一态'); }
+    ENG.mode = ev.mode || 'pointer';
+    clearTimeout(ENG.idleTimer);
+    showOverlay(true);
+    if (newTurn) { ENG.batch = null; showBatch(0, 0, null); note('新一轮：' + ENG.turnId + (ev.turnId == null ? '（本地推导）' : '')); }
+
+    var hadPt = hasPt;
+    var pt = (ev.x != null && ev.y != null) ? { x: ev.x, y: ev.y } : null;
+    if (pt) { prev = last; last = pt; hasPt = true; }
+    var tone = kind === 'grounding' ? 'warn' : 'primary';
+    hideAction();
+    if (pt) place(last, false);
+    if (pt && hadPt && (kind === 'move' || kind === 'click' || kind === 'double_click' || kind === 'right_click')) showTrail(prev, last, false);
+
+    if (ev.window) ENG.win = ev.window;
+    setCursorRole(pickCursorRoleFor(ev));
+    if (kind === 'drag') { showPlane(true); if (pt && hadPt) showTrack(prev, last); }
+    else if (kind === 'type') { showPlane(true); showSym('type', tone); }
+    else if (kind === 'scroll') { showPlane(true); showSym('scroll', tone); }
+    else if (kind === 'grounding') { showPlane(true); showSym('grounding', 'warn'); }
+    else if (kind === 'observe') { showPlane(false); showScan(ENG.win); }
+    else if (kind === 'screenshot') { showPlane(false); showShot(ENG.win); }
+    else if (kind === 'wait') { showPlane(true); }
+    else if (kind === 'key') { showPlane(true); }
+    else showPlane(true);
+
+    startGlowRing();
+    setGlowTone(tone);
+    setPlate(ENG.batch && !ENG.batch.done ? batchText() : withDots(capsuleText(kind, ENG.mode, ev.button)));
+    showTelemetry(true);
+    showWinhl(ENG.win);
+    setHud({ title: ev.targetTitle, mode: ENG.mode, dpi: ev.dpiScale, window: ev.window });
+    engineStatus(stateLabel(kind, ev.button));
+  }
+
+  function stateLabel(kind, button) {
+    if (kind === 'click' && button === 'right') return '右键';
+    var map = { move: '移动', click: '单击', double_click: '双击', drag: '拖动', type: '输入', scroll: '滚动', grounding: '视觉定位', observe: '观察', screenshot: '截屏', wait: '等待', key: '按键' };
+    return map[kind] || '步骤';
+  }
+
+  function onStepApplied(ev, now) {
+    if (ev.stepSeq != null && ev.stepSeq !== ENG.stepSeq) { note('收到已结束步骤的结果，忽略'); return; }
+    var kind = ev.kind || ENG.kind || 'observe';
+    if (ev.mode) ENG.mode = ev.mode;
+    ENG.open = false;
+    ENG.lastStepAt = now;
+    setHud({ elapsed: ev.elapsedMs, verified: ev.verified, stable: ev.stable, changed: ev.changed, mode: ev.mode || ENG.mode, dpi: ev.dpiScale });
+    // 动作动画至少可见 MIN_SHOW_MS（后台步骤往往很快结束）；到点再收尾回待命。
+    var finish = function () {
+      if (ENG.open) return;
+      hideAction();
+      if (kind === 'click' || kind === 'double_click' || kind === 'right_click') {
+        showMark(kind === 'double_click' ? 'double' : (kind === 'right_click' || ev.button === 'right') ? 'right' : 'click', false);
+      } else if (kind === 'grounding') showMark('grounding', false);
+      showWinhl(ENG.win);
+      showPlane(true);
+      setGlowTone('primary');
+      setPlate(ENG.batch && !ENG.batch.done ? batchText() : withDots(COPY.idle));
+      engineStatus('待命');
+      scheduleIdle();
+    };
+    var held = Math.max(0, (MIN_SHOW_MS[kind] || 300) - (now - (ENG.actionAt || now)));
+    var tk = ++ENG.actTok;
+    if (held > 0) {
+      later(function () { if (ENG.actTok === tk && !ENG.open) finish(); }, held);
+    } else {
+      finish();
+    }
+    note('第 ' + ENG.stepSeq + ' 步完成' + (ev.elapsedMs != null ? ' · ' + ev.elapsedMs + ' ms' : ''));
+  }
+
+  function onStepFailed(ev, now) {
+    if (ev.mode) ENG.mode = ev.mode;
+    ENG.open = false;
+    ENG.lastStepAt = now;
+    var code = ev.code || 'NOT_AVAILABLE';
+    var text = COPY.code[code] || COPY.code.NOT_AVAILABLE;
+    var capability = code === 'POINTER_DISABLED' || code === 'SHOT_DISABLED';
+    var tone = (capability || code === 'ELEVATED_WINDOW') ? 'danger' : 'warn';
+    hideAction();
+    showPlane(false);
+    showSym(capability ? 'off' : 'unavailable', tone);
+    setGlowTone(tone);
+    showWinhl(ENG.win);
+    engineStatus('失败');
+    note('第 ' + ENG.stepSeq + ' 步失败：' + text + '（' + code + '）');
+    if (capability) { ENG.disabled = true; setPlate('能力已禁用'); note('能力被禁用，保持到会话恢复'); return; }
+    setPlate(text);
+    var tk = ++ENG.tok;
+    later(function () {
+      if (ENG.tok !== tk || ENG.open || ENG.frozen || ENG.takeover || ENG.disabled) return;
+      enterDefault('失败后回空闲');
+    }, 900);
+    scheduleIdle();
+  }
+
+  function onStepYielded(ev) {
+    ENG.open = false;
+    clearTimeout(ENG.idleTimer);
+    if (ev.reason === 'user-input') {
+      ENG.takeover = true;
+      hideAction();
+      showPlane(false);
+      showSym('person', 'danger');
+      setGlowTone('warn');
+      setPlate(COPY.yield);
+      showYield('yield');
+      showSysptr(sysPoint(), false);
+      showWinhl(ENG.win);
+      engineStatus('让出');
+      note('检测到用户输入，已让出；停手后自动恢复');
+    } else {
+      setGlowTone('warn');
+      if (ev.reason === 'esc') stopGlowRing(false);
+      setPlate('已让出');
+      engineStatus('让出');
+      note('在途步骤被让出（' + (ev.reason || '未知') + '）');
+    }
+  }
+
+  function batchText() {
+    var b = ENG.batch;
+    if (!b) return '';
+    return b.done ? ('批量完成 ' + b.applied + '/' + b.total) : ('批量操作中 ' + b.index + '/' + b.total);
+  }
+  function onBatchBegin(ev) {
+    ENG.batch = { id: ev.batchId, total: ev.total || 0, index: 0, done: false, applied: 0, failed: 0 };
+    showBatch(0, ENG.batch.total, null);
+    startGlowRing();
+    setGlowTone('primary');
+    setPlate(batchText());
+    note('批量开始：共 ' + ENG.batch.total + ' 步');
+  }
+  function onBatchStep(ev) {
+    if (!ENG.batch) ENG.batch = { id: ev.batchId, total: ev.total || 0, index: 0, done: false, applied: 0, failed: 0 };
+    ENG.batch.index = ev.index;
+    if (ev.total) ENG.batch.total = ev.total;
+    showBatch(ev.index, ENG.batch.total, null);
+    startGlowRing();
+    setGlowTone('primary');
+    setPlate(batchText());
+  }
+  function onBatchEnd(ev) {
+    var b = ENG.batch || { total: ev.total || 0, index: 0 };
+    b.done = true;
+    b.total = ev.total || b.total;
+    b.applied = ev.applied != null ? ev.applied : b.index;
+    b.failed = ev.failed || 0;
+    ENG.batch = b;
+    showBatch(b.applied, b.total, { applied: b.applied, failed: b.failed, elapsedMs: ev.elapsedMs, stopped: ev.stopped, failedAt: ev.failedAt });
+    setGlowTone(ev.stopped ? 'warn' : 'ok');
+    setPlate(ev.stopped ? ('批量中断 ' + b.applied + '/' + b.total) : ('批量完成 ' + b.applied + '/' + b.total));
+    engineStatus('批量');
+    note('批量结束：成功 ' + b.applied + ' · 失败 ' + b.failed);
+  }
+
+  function onFallback(ev) {
+    /* rect 只进事件日志，不上屏画框 */
+    showPlane(false);
+    showSym('grounding', 'warn');
+    startGlowRing();
+    setGlowTone('warn');
+    setPlate(COPY.grounding);
+    engineStatus('视觉定位');
+    note('视觉兜底：' + (ev.via || '未知') + (ev.confidence != null ? ' · 置信 ' + ev.confidence : ''));
+  }
+
+  function onEscWarn(ev) {
+    var ms = ev.windowMs || 1400;
+    ENG.escWarn = true; ENG.escAt = performance.now();
+    setGlowTone('warn');
+    setPlate(COPY.escWarn);
+    engineStatus('Esc 预警');
+    note('Esc 预警：' + ms + ' ms 内再按一次才冻结');
+    clearTimeout(ENG.escTimer);
+    ENG.escTimer = setTimeout(function () {
+      ENG.escWarn = false;
+      if (ENG.frozen || ENG.disabled) return;
+      if (ENG.open) { setGlowTone(ENG.kind === 'grounding' ? 'warn' : 'primary'); setPlate(withDots(capsuleText(ENG.kind, ENG.mode))); }
+      else enterDefault('预警过期');
+      note('预警过期，未冻结，操作继续');
+    }, ms);
+  }
+
+  function onSessionEnd(ev) {
+    clearTimeout(ENG.idleTimer); clearTimeout(ENG.escTimer);
+    ENG.open = false; ENG.escWarn = false;
+    var reason = ev.reason || 'shutdown';
+    /* 辉光环在 done / 急停 / 取消 / 断开 / 退出时一律熄灭（不等 2s 静默淡出）。 */
+    stopGlowRing(false);
+    ENG.batch = null;
+    showBatch(0, 0, null);
+    showWinhl(null);
+    ENG.win = null;
+    hideAction();
+    showPlane(false);
+    showYield('');
+    els.sysptr.style.opacity = 0;
+    showTelemetry(false);
+    if (reason === 'esc' || reason === 'disabled') {
+      if (reason === 'esc') ENG.frozen = true; else ENG.disabled = true;
+      setGlowTone('danger');
+      setPlate(reason === 'esc' ? '已急停' : '能力已禁用');
+      engineStatus(reason === 'esc' ? '急停' : '不可用');
+      note((reason === 'esc' ? '已急停' : '能力已禁用') + '：辉光已熄灭');
+      later(function () {
+        if (ringActive || ENG.open) return;
+        els.sym.classList.remove('is-on');
+        setPlate(null);
+        showOverlay(false);
+      }, 1200);
+    } else {
+      endTurn(reason === 'done' ? '本轮完成' : (reason === 'disconnect' ? '连接已断开' : '进程退出'));
+    }
+  }
+
+  function onResume(ev) {
+    showOverlay(true);
+    ENG.frozen = ENG.takeover = ENG.disabled = false;
+    ENG.escWarn = false;
+    ENG.forceNewTurn = true;
+    ENG.lastStepAt = 0;
+    showYield('');
+    els.sysptr.style.opacity = 0;
+    enterDefault('已恢复');
+    setGlowTone('ok');
+    setPlate(COPY.resumed);
+    engineStatus('恢复');
+    note('已恢复（' + (ev.by === 'user-confirm' ? '用户确认' : ev.by === 'auto' ? '自动' : '未注明') + '）');
+    scheduleIdle();
+  }
+
+  function scheduleIdle() {
+    clearTimeout(ENG.idleTimer);
+    ENG.idleTimer = setTimeout(function () { endTurn('静默 2 秒'); }, 2000);
+  }
+  function endTurn(why) {
+    clearTimeout(ENG.idleTimer);
+    note('一轮收尾：' + why + (ringActive ? '，辉光保持到任务确认完成' : '，覆盖层隐藏'));
+    engineStatus('idle');
+    ENG.batch = null;
+    showBatch(0, 0, null);
+    hideAction();
+    showPlane(false);
+    showWinhl(null);
+    ENG.win = null;
+    showYield('');
+    els.sysptr.style.opacity = 0;
+    setPlate(null);
+    showTelemetry(false);
+    /* 空闲思考（2s 静默）只收起临时动作图层，周界辉光继续整圈呼吸，直到 done/急停/取消/断开。 */
+    if (!ringActive) showOverlay(false);
+  }
+
+  /* ───────── 桥（挂到 window，供 Rust evaluate_script 调用） ───────── */
+
+  /* 喂事件：真实 @@event 对象（未知事件/字段忽略），返回是否被接受 */
+  window.__prismFeed = function (ev) {
+    if (typeof ev === 'string') { try { ev = JSON.parse(ev); } catch (e) { return false; } }
+    if (!ev || typeof ev !== 'object') return false;
+    feedCount++;
+    if (ev.event != null) lastEvent = String(ev.event);
+    if (ev.kind != null) lastKind = String(ev.kind);
+    feed(ev);
+    return true;
+  };
+
+  /* 外观开关：{glow, plate, strength, position, telemetry, batchHud, winhl, plane}，缺省/未知字段沿用现值 */
+  /* 按显示器矩形驱动辉光环（第一版默认主屏全幅；传 null 恢复跟随视口，供后续多显示器调用） */
+  window.__prismGlowRect = function (rect) {
+    if (rect == null) { layoutRing(null, false); return true; }
+    if (typeof rect !== 'object') return false;
+    layoutRing(rect, true);
+    return true;
+  };
+
+  window.__prismConf = function (conf) {
+    if (typeof conf === 'string') { try { conf = JSON.parse(conf); } catch (e) { return false; } }
+    if (!conf || typeof conf !== 'object') return false;
+    function has(k) { return Object.prototype.hasOwnProperty.call(conf, k); }
+    if (has('glow')) CONF.glow = !!conf.glow;
+    if (has('plate')) CONF.plate = !!conf.plate;
+    if (has('telemetry')) CONF.telemetry = !!conf.telemetry;
+    if (has('batchHud')) CONF.batchHud = !!conf.batchHud;
+    if (has('winhl')) CONF.winhl = !!conf.winhl;
+    if (has('plane')) CONF.plane = !!conf.plane;
+    if (conf.strength === 'weak' || conf.strength === 'mid' || conf.strength === 'strong') CONF.strength = conf.strength;
+    if (conf.position === 'top' || conf.position === 'bottom' || conf.position === 'center') CONF.position = conf.position;
+    applyConf();
+    buildWaves(true);
+    return true;
+  };
+
+  /* 回空闲：清空引擎状态、隐藏、计数归零 */
+  window.__prismReset = function () {
+    clearTimers();
+    clearTimeout(ENG.idleTimer); clearTimeout(ENG.escTimer);
+    resetEngine();
+    stopGlowRing(true);
+    hideAll();
+    showOverlay(false);
+    setPlate(null); showTelemetry(false); showBatch(0, 0, null); showYield('');
+    els.sysptr.style.opacity = 0;
+    hasPt = false; last = { x: 0, y: 0 }; prev = { x: 0, y: 0 };
+    place(last, true);
+    hud = { title: null, mode: null, dpi: null, elapsed: null, verified: null, stable: null, changed: null, step: null };
+    renderHud();
+    feedCount = 0; lastEvent = null; lastKind = null; unknownEvents = 0;
+    curStatus = 'idle'; lastNote = '';
+    return true;
+  };
+
+  /* 自检用调试信息 */
+  window.__prismDebug = function () {
+    return JSON.stringify({
+      ready: true,
+      feedCount: feedCount,
+      lastEvent: lastEvent,
+      lastKind: lastKind,
+      state: curStatus,
+      visible: !screenEl.classList.contains('is-idle'),
+      glowActive: ringActive,
+      glowVisible: ringActive && !els.glow.classList.contains('is-off'),
+      glowOffClass: els.glow.classList.contains('is-off'),
+      glowStage: String(els.glow.dataset.stage || '0'),
+      glowBreath: els.glow.classList.contains('is-breath'),
+      waveCount: $$('.wwave', els.glow).length,
+      cursorRole: cursorRoleName,
+      cursorRoleCount: AgentCursorGeom.CURSOR_ORDER.length,
+      cursorDistinctCount: Object.keys(AgentCursorGeom.CURSOR_SVG).filter(function (k, idx, arr) { return arr.indexOf(k) === 0; }).length,
+      cursorMapTest: (pickCursorRoleFor({ kind: 'type' }) === 'IBeam' && pickCursorRoleFor({ kind: 'wait' }) === 'Wait' && pickCursorRoleFor({ kind: 'drag' }) === 'SizeAll' && pickCursorRoleFor({ kind: 'click', targetRole: 'link' }) === 'Hand' && resolveCursorRole('pointer') === 'Hand' && resolveCursorRole('text') === 'IBeam' && resolveCursorRole('col-resize') === 'ColResize' && resolveCursorRole('not-allowed') === 'No'),
+      telemetryOnRight: (els.telemetry.offsetLeft + els.telemetry.offsetWidth * 0.5) > (window.innerWidth * 0.5),
+      waveHalfOpacity: (function () { var n = document.querySelector('.wwave.wv-2'); return !!n && Math.abs(parseFloat(getComputedStyle(n).opacity) - 0.5 * (parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--wave-boost')) || 1)) < 0.02; })(),
+      prismAuraOk: !!(document.querySelector('.plate__aura') && getComputedStyle(els.plate).zIndex === '30' && (getComputedStyle(document.querySelector('.plate__word')).backgroundImage || '').indexOf('linear-gradient') !== -1),
+      batchBelowTelemetry: (parseFloat(getComputedStyle(els.batch).top) || 0) > (parseFloat(getComputedStyle(els.telemetry).top) || 0),
+      waveSig: waveSig,
+      glowRect: glowRect,
+      ringRectTest: normRingRect({ x: 10, y: 20, w: 800, h: 600 }, 2560, 1600),
+      ringRectClampTest: normRingRect({ x: 3000, y: -50, w: 9999, h: 9999 }, 2560, 1600)
+    });
+  };
+
+  /* ── 初始化：默认外观、空闲隐藏、就绪握手 ── */
+  if (/[?&]still\b/.test(location.search)) document.documentElement.classList.add('is-still');
+  layoutRing(null, false);
+  setCursorRole('Arrow');
+  window.addEventListener('resize', function () { if (!glowRectPinned) layoutRing(null, false); });
+  applyConf();
+  stopGlowRing(true);
+  showOverlay(false);
+  hideAll();
+  setPlate(null);
+  showTelemetry(false);
+  showWinhl(null);
+  showBatch(0, 0, null);
+  showYield('');
+  els.sysptr.style.opacity = 0;
+  place(last, true);
+  try {
+    if (window.ipc && typeof window.ipc.postMessage === 'function') {
+      window.ipc.postMessage(JSON.stringify({ from: 'overlay', type: 'ready' }));
+    }
+  } catch (err) { /* 非桌面宿主（本地浏览器打开）时忽略 */ }
+})();
+</script>
+</body>
+</html>

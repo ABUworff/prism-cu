@@ -1,0 +1,1001 @@
+﻿<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>prism-cu</title>
+<link rel="stylesheet" href="assets/tokens.css">
+<style>
+  html, body { height: 100%; overflow: hidden; }
+  body { margin: 0; background: var(--desk); }
+  [hidden] { display: none !important; }
+
+  /* ── 窗口外壳：无边框窗口上自绘标题栏，整窗铺满 WebView ── */
+  .win {
+    width: 100vw; height: 100vh; display: flex; flex-direction: column; overflow: hidden;
+    background: var(--sheet);
+  }
+  .titlebar { flex: none; height: 44px; display: flex; align-items: center; gap: var(--s3); padding: 0 var(--s2) 0 var(--s3); border-bottom: 1px solid var(--line); -webkit-user-select: none; user-select: none; }
+  .brand { display: flex; align-items: center; gap: var(--s2); font-size: 13px; font-weight: 600; }
+  .brand__mark { flex: none; height: 24px; width: auto; display: block; }
+  .brand__script { font-family: var(--script); font-size: 26px; line-height: 1; color: var(--primary-deep); }
+  .brand__tag { padding: 0 6px; border: 1px solid var(--line-strong); border-radius: var(--r-ctl); font-size: 10px; line-height: 16px; color: var(--ink-2); }
+  .spacer { flex: 1; }
+  .wctl { display: flex; gap: 2px; }
+  .wctl button { width: 32px; height: 28px; display: grid; place-items: center; border: 0; border-radius: var(--r-ctl); background: transparent; color: var(--ink-2); cursor: pointer; transition: background var(--dur) var(--ease); }
+  .wctl button:hover { background: var(--surface-2); }
+  .wctl svg { width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 1.2; stroke-linecap: round; }
+
+  .body { flex: 1; display: flex; min-height: 0; }
+
+  /* ── 左栏 ── */
+  .rail { flex: none; width: 208px; display: flex; flex-direction: column; gap: 2px; padding: var(--s3) var(--s2); background: var(--chassis); border-right: 1px solid var(--line); }
+  .nav { display: flex; align-items: center; gap: var(--s2); width: 100%; height: 32px; padding: 0 var(--s2); border: 0; border-radius: var(--r-ctl); background: transparent; color: var(--ink-2); font-weight: 500; text-align: left; cursor: pointer; transition: background var(--dur) var(--ease), color var(--dur) var(--ease); }
+  .nav:hover { background: var(--surface-2); }
+  .nav[aria-current="page"] { background: var(--selected); color: var(--ink); }
+  .nav svg { flex: none; width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+  .rail-foot { margin-top: auto; display: flex; align-items: center; gap: var(--s2); padding: 0 var(--s2); color: var(--ink-3); }
+  .rail-foot .mono { margin-left: auto; }
+
+  .dot { flex: none; display: inline-block; width: 8px; height: 8px; border-radius: var(--r-dot); background: var(--ink-3); }
+  .dot.ok { background: var(--ok); }
+  .dot.warn { background: var(--warn); }
+  .dot.danger { background: var(--danger); }
+  .dot.primary { background: var(--primary); }
+
+  /* ── 内容区 ── */
+  .content { flex: 1; min-width: 0; overflow: auto; padding: var(--s4); }
+  .page { display: none; max-width: 900px; }
+  .page.is-on { display: block; }
+  .page h1 { margin: 0 0 var(--s1); font-size: 20px; font-weight: 600; line-height: 1.4; }
+  .page .sub { margin: 0 0 var(--s4); color: var(--ink-2); }
+  .grid { display: grid; gap: var(--s3); }
+  .g3 { grid-template-columns: repeat(3, 1fr); }
+  .g2 { grid-template-columns: 1fr 1fr; }
+  .mt { margin-top: var(--s3); }
+  .card { background: var(--sheet); border: 1px solid var(--line); border-radius: var(--r-card); padding: var(--s3); }
+  .card > h2 { margin: 0 0 var(--s2); font-size: 12px; font-weight: 600; }
+  .card > h2 .hint { margin-left: var(--s2); color: var(--ink-3); font-weight: 400; }
+  .card-note { margin: var(--s2) 0 0; color: var(--ink-3); }
+  .placeholder { color: var(--ink-3); }
+
+  .tile-label { color: var(--ink-3); }
+  .tile-value { display: flex; align-items: center; gap: var(--s2); margin: var(--s1) 0 var(--s2); font-size: 16px; font-weight: 600; }
+  dl.kv { display: grid; grid-template-columns: auto 1fr; gap: 4px var(--s3); margin: 0; }
+  dl.kv dt { color: var(--ink-3); }
+  dl.kv dd { margin: 0; text-align: right; word-break: break-all; }
+
+  /* ── 控件 ── */
+  .btn { flex: none; white-space: nowrap; height: 28px; padding: 0 var(--s3); border: 1px solid var(--line-strong); border-radius: var(--r-ctl); background: var(--surface-2); font-weight: 500; cursor: pointer; transition: background var(--dur) var(--ease), border-color var(--dur) var(--ease); }
+  .btn:hover { background: var(--selected); border-color: var(--primary); }
+  .btn--primary { background: var(--inverse); border-color: var(--inverse); color: var(--inverse-ink); }
+  .btn--primary:hover { background: var(--primary-deep); border-color: var(--primary-deep); }
+  .btn--ghost { background: transparent; border-color: transparent; color: var(--ink-2); }
+  .btn--ghost:hover { background: var(--surface-2); border-color: transparent; }
+  .btn--danger { color: var(--danger); border-color: rgba(196, 92, 92, .45); background: transparent; }
+  .btn--danger:hover { background: rgba(196, 92, 92, .08); border-color: var(--danger); }
+  .btn[disabled] { opacity: .5; cursor: not-allowed; }
+  .row { display: flex; align-items: center; gap: var(--s2); }
+  .row--between { justify-content: space-between; }
+  .row--wrap { flex-wrap: wrap; }
+
+  .sw { position: relative; flex: none; width: 36px; height: 20px; padding: 0; border: 0; border-radius: 10px; background: var(--line-strong); cursor: pointer; transition: background var(--dur) var(--ease); }
+  .sw::after { content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: var(--r-dot); background: var(--sheet); transition: transform var(--dur) var(--ease); }
+  .sw[aria-checked="true"] { background: var(--primary); }
+  .sw[aria-checked="true"]::after { transform: translateX(16px); }
+  .sw[disabled] { opacity: .55; cursor: not-allowed; }
+
+  .seg { display: inline-flex; gap: 2px; padding: 2px; background: var(--surface-2); border: 1px solid var(--line); border-radius: var(--r-ctl); }
+  .seg button { height: 24px; padding: 0 12px; border: 1px solid transparent; border-radius: var(--r-ctl); background: transparent; color: var(--ink-2); cursor: pointer; transition: background var(--dur) var(--ease), color var(--dur) var(--ease); }
+  .seg button[aria-pressed="true"] { background: var(--sheet); border-color: var(--line-strong); color: var(--ink); }
+
+  .field { display: flex; align-items: center; justify-content: space-between; gap: var(--s3); padding: var(--s2) 0; border-bottom: 1px solid var(--line); }
+  .field:last-child { border-bottom: 0; }
+  .field .t { font-weight: 500; }
+  .field .d { color: var(--ink-3); }
+
+  .code { display: flex; align-items: center; justify-content: space-between; gap: var(--s3); padding: var(--s2) var(--s3); background: var(--chassis); border: 1px solid var(--line); border-radius: var(--r-ctl); font-family: var(--mono); }
+  .code > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  /* ── 表格 ── */
+  .tbl { width: 100%; border-collapse: collapse; }
+  .tbl th { padding: var(--s2) var(--s3) var(--s2) 0; text-align: left; font-size: 11px; font-weight: 500; color: var(--ink-3); border-bottom: 1px solid var(--line); }
+  .tbl td { padding: var(--s2) var(--s3) var(--s2) 0; border-bottom: 1px solid var(--line); vertical-align: middle; }
+  .tbl tr:last-child td { border-bottom: 0; }
+  .tbl td.num, .tbl th.num { text-align: right; padding-right: 0; }
+  .tbl td.num:not(:last-child), .tbl th.num:not(:last-child) { padding-right: var(--s3); }
+  .tag { display: inline-flex; align-items: center; gap: 6px; }
+  .tag.ok { color: var(--ok); }
+  .tag.warn { color: var(--warn); }
+  .tag.danger { color: var(--danger); }
+  .tag.idle { color: var(--ink-3); }
+
+  /* ── 工具清单 ── */
+  .toolgroup + .toolgroup { margin-top: var(--s3); }
+  .toolgroup h3 { margin: 0 0 var(--s2); font-size: 11px; font-weight: 500; color: var(--ink-3); }
+  .tools { display: grid; grid-template-columns: repeat(3, 1fr); gap: var(--s2); }
+  .tool { display: flex; align-items: center; gap: var(--s2); min-width: 0; padding: var(--s2) 12px; border: 1px solid var(--line); border-radius: var(--r-ctl); background: var(--sheet); }
+  .tool .n { flex: none; font-family: var(--mono); }
+  .tool .d { margin-left: auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-3); }
+
+  /* ── 管理员模式步骤 ── */
+  .steps { display: grid; grid-template-columns: repeat(4, 1fr); gap: var(--s2); margin: var(--s3) 0 0; padding: 0; list-style: none; }
+  .steps li { display: flex; gap: var(--s2); padding: var(--s2) 12px; border: 1px solid var(--line); border-radius: var(--r-ctl); color: var(--ink-3); transition: border-color var(--dur) var(--ease), background var(--dur) var(--ease), color var(--dur) var(--ease); }
+  .steps .no { flex: none; width: 18px; height: 18px; display: grid; place-items: center; border: 1px solid var(--line-strong); border-radius: var(--r-dot); font-family: var(--mono); font-size: 10px; }
+  .steps li.is-done { color: var(--ink-2); border-color: var(--line-strong); }
+  .steps li.is-done .no { background: var(--primary); border-color: var(--primary); color: var(--inverse-ink); }
+  .steps li.is-now { color: var(--ink); border-color: var(--primary); background: var(--primary-wash); }
+  .steps li.is-now .no { border-color: var(--primary); color: var(--primary-deep); }
+
+  .levels { display: grid; gap: var(--s2); }
+  .level { display: flex; align-items: center; gap: var(--s3); padding: var(--s2) 12px; border: 1px solid var(--line); border-radius: var(--r-ctl); }
+  .level .lv { flex: none; width: 34px; font-family: var(--mono); font-weight: 500; }
+  .level .d { color: var(--ink-2); }
+  .level .e { margin-left: auto; color: var(--ink-3); }
+
+  /* ── 覆盖层设置：缩略预览 ── */
+  .ovl-grid { display: grid; grid-template-columns: 1.15fr 1fr; gap: var(--s4); align-items: start; }
+  .preview { position: relative; aspect-ratio: 16 / 10; overflow: hidden; background: var(--desk); border: 1px solid var(--line); border-radius: var(--r-card); --glow-rgb: 160, 124, 91; --glow-line: 2px; --glow-spread: 14px; }
+  .preview .pv-glow { position: absolute; inset: 0; box-shadow: inset 0 0 0 var(--glow-line) rgba(var(--glow-rgb), .78), inset 0 0 var(--glow-spread) rgba(var(--glow-rgb), .34); transition: box-shadow var(--dur) var(--ease); }
+  .preview.is-off .pv-glow { opacity: 0; }
+  @keyframes pvbreath { 0%, 100% { opacity: 1; } 50% { opacity: .8; } }
+  .preview.is-breath .pv-glow { animation: pvbreath 2.4s ease-in-out infinite; }
+  .preview .pv-win { position: absolute; left: 16%; top: 30%; width: 54%; height: 50%; background: var(--sheet); border: 1px solid var(--line); border-radius: var(--r-ctl); }
+  .preview .pv-win::before { content: ""; position: absolute; left: 10px; right: 10px; top: 12px; height: 6px; border-radius: 3px; background: var(--surface-2); }
+  .preview .pv-plate { position: absolute; left: 50%; top: 10px; transform: translateX(-50%); display: flex; flex-direction: column; align-items: center; gap: 3px; text-align: center; transition: top var(--dur-l) var(--ease), opacity var(--dur) var(--ease); }
+  .preview .pv-plate b { display: block; font-family: var(--script); font-size: 28px; line-height: 1.05; font-weight: 400; color: var(--primary-deep); }
+  .preview .pv-plate span { max-width: 170px; padding: 1px 8px; background: var(--float); border: 1px solid rgba(160, 124, 91, .55); border-radius: 999px; font-size: 9px; line-height: 1.5; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .preview .pv-plate[data-pos="bottom"] { top: auto; bottom: 10px; }
+  .preview .pv-plate[data-pos="center"] { top: 50%; transform: translate(-50%, -50%); }
+  .preview .pv-hud { position: absolute; top: 10px; left: 10px; width: 38px; height: 22px; background: var(--float); border: 1px solid var(--float-line); border-radius: var(--r-ctl); }
+  .preview .pv-hud.r { left: auto; right: 10px; }
+  .preview .pv-hl { position: absolute; left: calc(16% - 4px); top: calc(30% - 4px); width: calc(54% + 8px); height: calc(50% + 8px); border: 1px solid rgba(160, 124, 91, .5); border-radius: 8px; }
+  .preview .pv-plane { position: absolute; left: 52%; top: 55%; width: 14px; height: 14px; overflow: visible; }
+  .preview .pv-off { opacity: 0; }
+
+  .checks { display: grid; grid-template-columns: 1fr 1fr; gap: var(--s2) var(--s3); }
+  .check { display: flex; align-items: center; gap: var(--s2); cursor: pointer; }
+  .check input { accent-color: var(--primary); margin: 0; }
+
+  .toast { position: fixed; left: 50%; bottom: var(--s5); z-index: 20; transform: translate(-50%, 8px); max-width: min(720px, calc(100vw - 48px)); padding: var(--s2) var(--s3); background: var(--inverse); color: var(--inverse-ink); border-radius: var(--r-ctl); opacity: 0; pointer-events: none; transition: opacity var(--dur) var(--ease), transform var(--dur) var(--ease); }
+  .toast.is-on { opacity: 1; transform: translate(-50%, 0); }
+
+  @media (max-width: 860px) {
+    .g3, .g2, .tools, .steps, .ovl-grid, .checks { grid-template-columns: 1fr; }
+    .rail { width: 168px; }
+  }
+</style>
+</head>
+<body>
+
+<div class="win" role="application" aria-label="prism-cu 主程序窗口">
+  <div class="titlebar" id="titlebar">
+    <div class="brand">
+                              <svg class="brand__mark" viewBox="15 3 72 68" aria-hidden="true">
+      <defs>
+      <clipPath id="cu-screen-clip"><rect x="18" y="6" width="52" height="38" rx="7"/></clipPath>
+      <filter id="cu-plane-shadow" x="40" y="24" width="52" height="50" filterUnits="userSpaceOnUse">
+      <feDropShadow dx="0" dy="1.2" stdDeviation="1.5" flood-color="#3A2E24" flood-opacity=".22"/>
+      </filter>
+      </defs>
+      <!-- 显示器：主色屏面 + 浅主色底带 -->
+      <g clip-path="url(#cu-screen-clip)">
+      <rect x="18" y="6" width="52" height="38" fill="#A07C5B"/>
+      <rect x="18" y="35" width="52" height="9" fill="#C9AE93"/>
+      </g>
+      <!-- 窗口格 2×2 -->
+      <rect x="25.5" y="12" width="9" height="7.5" rx="1.4" fill="#FFFCF7"/>
+      <rect x="27.3" y="13.6" width="4" height="1.3" rx=".7" fill="#A07C5B"/>
+      <rect x="36.5" y="12" width="9" height="7.5" rx="1.4" fill="#F5EFE4"/>
+      <rect x="38.3" y="13.6" width="4" height="1.3" rx=".7" fill="#A07C5B"/>
+      <rect x="25.5" y="21.5" width="9" height="7.5" rx="1.4" fill="#D2BEA6"/>
+      <rect x="36.5" y="21.5" width="9" height="7.5" rx="1.4" fill="#EFE5D7"/>
+      <!-- 闪电：实机速度 -->
+      <path transform="translate(-7.08 -2.26) scale(1.12)" d="M60.16 15.74 L60.32 12.03 Q60.5 7.8 58.14 11.31 L52.96 19.02 Q51.5 21.2 54.13 21.2 L55.62 21.2 Q57.7 21.2 56.92 23.13 L55.83 25.82 Q54.3 29.6 57.06 26.6 L63.99 19.06 Q65.7 17.2 63.18 17.2 L61.56 17.2 Q60.1 17.2 60.16 15.74 Z"
+      fill="#FFFCF7" stroke="#FFFCF7" stroke-width=".8" stroke-linejoin="round"/>
+      <!-- 支架与底座（对齐屏面中线 x=44） -->
+      <path d="M40.6 44 Q42 44 42 45.4 L42 47.8 Q42 49.2 40.6 49.2 L35.4 49.2 Q34 49.2 34 50.6 L34 52.2 Q34 53.6 35.4 53.6 L52.6 53.6 Q54 53.6 54 52.2 L54 50.6 Q54 49.2 52.6 49.2 L47.4 49.2 Q46 49.2 46 47.8 L46 45.4 Q46 44 47.4 44 Z"
+      fill="#7E5E43"/>
+      <!-- 光标：定稿纸飞机资产（layout/components 同一路径） -->
+      <g filter="url(#cu-plane-shadow)">
+      <g transform="translate(46 28.5) scale(1.18)">
+      <path d="M2 2 L22.76 9.65 A4 4 0 0 1 23.65 16.7 L19.54 19.54 L16.7 23.65 A4 4 0 0 1 9.65 22.76 L2 2 Z"
+      fill="#FFFCF7" stroke="#7E5E43" stroke-width="1.5" stroke-linejoin="round"/>
+      </g>
+      </g>
+      </svg>
+      <span class="brand__script">Prism</span><span class="brand__tag mono">cu</span>
+    </div>
+    <div class="spacer"></div>
+    <div class="wctl">
+      <button type="button" data-wctl="min" aria-label="最小化"><svg viewBox="0 0 12 12"><path d="M2 6h8"/></svg></button>
+      <button type="button" data-wctl="max" aria-label="最大化"><svg viewBox="0 0 12 12"><rect x="2" y="2" width="8" height="8" rx="1"/></svg></button>
+      <button type="button" data-wctl="close" aria-label="关闭"><svg viewBox="0 0 12 12"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7"/></svg></button>
+    </div>
+  </div>
+
+  <div class="body">
+    <nav class="rail" aria-label="主导航">
+      <button type="button" class="nav" data-page="overview" aria-current="page"><svg viewBox="0 0 16 16"><rect x="2.5" y="2.5" width="4.5" height="4.5" rx="1"/><rect x="9" y="2.5" width="4.5" height="4.5" rx="1"/><rect x="2.5" y="9" width="4.5" height="4.5" rx="1"/><rect x="9" y="9" width="4.5" height="4.5" rx="1"/></svg>概览</button>
+      <button type="button" class="nav" data-page="mcp"><svg viewBox="0 0 16 16"><circle cx="3.5" cy="8" r="1.8"/><circle cx="12.5" cy="3.5" r="1.8"/><circle cx="12.5" cy="12.5" r="1.8"/><path d="M5.2 7.3l5.6-3M5.2 8.7l5.6 3"/></svg>MCP 接入</button>
+      <button type="button" class="nav" data-page="auth"><svg viewBox="0 0 16 16"><path d="M8 1.8 13 3.6v4.1c0 3-2.1 5.2-5 6.5-2.9-1.3-5-3.5-5-6.5V3.6z"/><path d="M5.8 8.1l1.6 1.6 3-3.2"/></svg>权限与授权</button>
+      <button type="button" class="nav" data-page="log"><svg viewBox="0 0 16 16"><path d="M5.5 4h8M5.5 8h8M5.5 12h8"/><path d="M2.5 4h.01M2.5 8h.01M2.5 12h.01"/></svg>操作记录</button>
+      <button type="button" class="nav" data-page="overlay"><svg viewBox="0 0 16 16"><path d="M2.5 6V3.5a1 1 0 0 1 1-1H6M10 2.5h2.5a1 1 0 0 1 1 1V6M13.5 10v2.5a1 1 0 0 1-1 1H10M6 13.5H3.5a1 1 0 0 1-1-1V10"/><circle cx="8" cy="8" r="1.6"/></svg>覆盖层</button>
+      <button type="button" class="nav" data-page="about"><svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.8"/><path d="M8 7.2v3.6M8 5.1h.01"/></svg>关于</button>
+      <div class="rail-foot"><span class="dot" id="railDot"></span><span id="railSvc">连接中…</span><span class="mono" id="railVer">v—</span></div>
+    </nav>
+
+    <main class="content">
+
+      <!-- ───────── 概览 ───────── -->
+      <section class="page is-on" id="page-overview">
+        <h1>概览</h1>
+        <p class="sub">服务状态、当前会话与急停入口。</p>
+
+        <div class="grid g3">
+          <div class="card">
+            <div class="tile-label">服务状态</div>
+            <div class="tile-value"><span class="dot" id="ovSvcDot"></span><span id="ovSvcText">连接中…</span></div>
+            <dl class="kv">
+              <dt>后端</dt><dd id="ovBackend">—</dd>
+              <dt>传输</dt><dd class="mono" id="ovTransport">—</dd>
+              <dt>运行时长</dt><dd class="mono" id="ovUptime">00:00:00</dd>
+            </dl>
+          </div>
+          <div class="card">
+            <div class="tile-label">当前会话</div>
+            <div class="tile-value"><span class="dot" id="ovSessDot"></span><span id="ovSessText">连接中…</span></div>
+            <dl class="kv">
+              <dt>最近动作</dt><dd id="ovLastDesc">—</dd>
+              <dt>本轮步数</dt><dd class="mono" id="ovSteps">—</dd>
+              <dt>最近耗时</dt><dd class="mono" id="ovElapsed">—</dd>
+            </dl>
+          </div>
+          <div class="card">
+            <div class="tile-label">急停</div>
+            <div class="tile-value"><span class="dot" id="ovStopDot"></span><span id="ovStopText">—</span></div>
+            <p class="card-note" style="margin:0 0 var(--s2)">1.4 秒内再按一次 Esc，冻结覆盖层并中止本轮。</p>
+            <button type="button" class="btn btn--danger" id="ovStopBtn">模拟急停</button>
+          </div>
+        </div>
+
+        <div class="grid g2 mt">
+          <div class="card">
+            <h2>管理员模式</h2>
+            <div class="field" style="border-bottom:0;padding-top:0">
+              <div>
+                <div class="t">当前权限：<span id="ovAuth">—</span></div>
+                <div class="d" id="ovAuthDesc">开启后由你确认 Windows 提权提示，重启后生效。</div>
+              </div>
+              <button type="button" class="btn" id="ovAuthBtn">开启管理员模式</button>
+            </div>
+          </div>
+          <div class="card">
+            <h2>整屏覆盖层</h2>
+            <div class="field" style="border-bottom:0;padding-top:0">
+              <div>
+                <div class="t">屏幕边框辉光 + 状态头</div>
+                <div class="d">全程穿透，不抢输入。</div>
+              </div>
+              <div class="row">
+                <button type="button" class="btn" id="ovPreviewBtn">打开预览</button>
+                <button type="button" class="btn btn--ghost" id="ovResetBtn">回空闲</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card mt">
+          <h2>最近事件<span class="hint">完整记录见「操作记录」</span></h2>
+          <table class="tbl">
+            <thead><tr><th>时间</th><th>事件</th><th>说明</th><th class="num">耗时</th></tr></thead>
+            <tbody id="ovRecent"><tr><td colspan="4" class="placeholder">连接中…</td></tr></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- ───────── MCP 接入 ───────── -->
+      <section class="page" id="page-mcp">
+        <h1>MCP 接入</h1>
+        <p class="sub">把 prism-cu 作为 MCP 服务端接入任意支持 MCP 的客户端。</p>
+
+        <div class="card">
+          <h2>接入状态</h2>
+          <table class="tbl">
+            <thead><tr><th>客户端</th><th>状态</th><th>传输</th><th class="num">可用工具</th></tr></thead>
+            <tbody id="mcpClients"><tr><td colspan="4" class="placeholder">连接中…</td></tr></tbody>
+          </table>
+          <div class="row mt"><button type="button" class="btn" id="mcpRescan">重新检测</button><span class="card-note" style="margin:0">无外部客户端时，由 Agent 以 stdio 启动本程序后自动连接。</span></div>
+        </div>
+
+        <div class="card mt">
+          <h2>配置指令<span class="hint">把这一行交给 Agent 的 MCP 配置</span></h2>
+          <div class="code"><span id="mcpCmd">prism-cu.exe</span><button type="button" class="btn" id="mcpCopy">复制</button></div>
+          <p class="card-note">无参数即 stdio 服务端；stdin 为管道时自动进入 MCP 模式。</p>
+        </div>
+
+        <div class="card mt">
+          <h2>工具清单<span class="hint">已启用 <span class="mono" id="toolCount">—</span> 个</span></h2>
+          <div id="tools"><p class="card-note" style="margin:0">正在读取工具清单…</p></div>
+          <p class="card-note">工具名只在主程序里出现，覆盖层上不显示；批量进度在覆盖层卡片中实时呈现。</p>
+        </div>
+      </section>
+
+      <!-- ───────── 权限与授权 ───────── -->
+      <section class="page" id="page-auth">
+        <h1>权限与授权</h1>
+        <p class="sub">管理员模式、动作分级与系统权限。</p>
+
+        <div class="card">
+          <h2>管理员模式</h2>
+          <div class="field" style="border-bottom:0;padding-top:0">
+            <div>
+              <div class="t">当前权限：<span id="authLevel">连接中…</span></div>
+              <div class="d" id="authDesc">开启后由你确认 Windows 提权提示；关闭后以普通权限重启。</div>
+            </div>
+            <button type="button" class="sw" id="authSwitch" role="switch" aria-checked="false" aria-label="管理员模式"></button>
+          </div>
+          <ol class="steps" id="authSteps">
+            <li data-step="1"><span class="no">1</span><span>打开开关</span></li>
+            <li data-step="2"><span class="no">2</span><span>你确认 Windows 提权提示</span></li>
+            <li data-step="3"><span class="no">3</span><span>程序以管理员身份重新启动</span></li>
+            <li data-step="4"><span class="no">4</span><span>新实例接管本次运行</span></li>
+          </ol>
+          <div class="row mt" id="authRestartRow" hidden>
+            <button type="button" class="btn" id="authRestart">以普通权限重启</button>
+            <span class="card-note" style="margin:0">关闭管理员模式会以普通权限重新启动本程序。</span>
+          </div>
+        </div>
+
+        <div class="grid g2 mt">
+          <div class="card">
+            <h2>动作分级</h2>
+            <div class="levels">
+              <div class="level"><span class="lv">L1</span><span class="d">只读：看屏幕、读控件</span><span class="e">直接执行</span></div>
+              <div class="level"><span class="lv">L2</span><span class="d">低危写：聚焦、悬停、滚动、输入</span><span class="e">执行并记录</span></div>
+              <div class="level"><span class="lv">L3</span><span class="d">高危写：删除、发送、支付、确认</span><span class="e">必须你点确认</span></div>
+            </div>
+            <div class="field mt"><div><div class="t">高危写必须由你确认</div><div class="d">始终开启，不可关闭。</div></div><button type="button" class="sw" role="switch" aria-checked="true" disabled aria-label="高危写必须由你确认"></button></div>
+            <div class="field"><div><div class="t">记录全部动作</div><div class="d">写入操作记录，可导出。</div></div><button type="button" class="sw" role="switch" aria-checked="true" data-toggle aria-label="记录全部动作"></button></div>
+          </div>
+          <div class="card">
+            <h2>系统权限</h2>
+            <table class="tbl">
+              <tbody>
+                <tr><td>屏幕捕获</td><td><span class="tag ok"><span class="dot ok"></span>已授予</span></td></tr>
+                <tr><td>输入注入</td><td><span class="tag ok"><span class="dot ok"></span>已授予</span></td></tr>
+                <tr><td>界面自动化</td><td><span class="tag ok"><span class="dot ok"></span>已授予</span></td></tr>
+                <tr><td>剪贴板</td><td><span class="tag warn"><span class="dot warn"></span>按需询问</span></td></tr>
+              </tbody>
+            </table>
+            <p class="card-note">拒绝规则：目标窗口权限高于 prism-cu 时直接拒绝。开启管理员模式后，这类窗口由管理员实例接管。</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- ───────── 操作记录 ───────── -->
+      <section class="page" id="page-log">
+        <h1>操作记录</h1>
+        <p class="sub">技术细节只出现在这里；覆盖层上只写中文短句。</p>
+        <div class="card">
+          <div class="row row--between row--wrap" style="margin-bottom:var(--s3)">
+            <div class="seg" id="logFilter" role="group" aria-label="筛选">
+              <button type="button" data-kind="all" aria-pressed="true">全部</button>
+              <button type="button" data-kind="状态" aria-pressed="false">状态</button>
+              <button type="button" data-kind="工具" aria-pressed="false">工具</button>
+              <button type="button" data-kind="系统" aria-pressed="false">系统</button>
+            </div>
+            <div class="row"><button type="button" class="btn btn--ghost" id="logExport">导出 JSONL</button><button type="button" class="btn btn--ghost" id="logClear">清空</button></div>
+          </div>
+          <table class="tbl">
+            <thead><tr><th>时间</th><th>事件</th><th>状态</th><th class="num">耗时</th><th>说明</th></tr></thead>
+            <tbody id="logRows"></tbody>
+          </table>
+          <p class="card-note" id="logEmpty">正在连接…</p>
+          <p class="card-note">共 <span class="mono" id="logCount">—</span> 条 · 日志文件 <span class="mono" id="logPath">—</span></p>
+        </div>
+      </section>
+
+      <!-- ───────── 覆盖层 ───────── -->
+      <section class="page" id="page-overlay">
+        <h1>覆盖层</h1>
+        <p class="sub">整屏辉光层与可见元素的开关。覆盖层全程穿透，不抢输入。</p>
+        <div class="ovl-grid">
+          <div>
+            <div class="preview" id="pv">
+              <div class="pv-glow"></div>
+              <div class="pv-hud" data-el="hud"></div>
+              <div class="pv-hud r" data-el="batch"></div>
+              <div class="pv-plate" id="pvPlate" data-pos="top"><b>Prism</b><span id="pvDesc">正在操作……</span></div>
+              <div class="pv-hl" data-el="hl"></div>
+              <div class="pv-win"></div>
+              <svg class="pv-plane" data-el="plane" viewBox="0 0 32 32" aria-hidden="true"><path d="M2 2 L22.76 9.65 A4 4 0 0 1 23.65 16.7 L19.54 19.54 L16.7 23.65 A4 4 0 0 1 9.65 22.76 L2 2 Z" fill="#FFFCF7" stroke="#A07C5B" stroke-width="1.4" stroke-linejoin="round"/></svg>
+            </div>
+            <p class="card-note">缩略预览随右侧设置变化；实际效果见覆盖层窗口（可在「概览」打开预览）。</p>
+          </div>
+          <div>
+            <div class="card">
+              <h2>辉光边框</h2>
+              <div class="field" style="padding-top:0"><div class="t">显示</div><button type="button" class="sw" role="switch" aria-checked="true" id="ovGlow" aria-label="显示辉光边框"></button></div>
+              <div class="field"><div class="t">颜色</div><div class="seg" id="ovGlowColor"><button type="button" data-v="state" aria-pressed="true">跟随状态</button><button type="button" data-v="primary" aria-pressed="false">固定主色</button><button type="button" data-v="indigo" aria-pressed="false">靛蓝对比</button></div></div>
+              <div class="field"><div class="t">强度</div><div class="seg" id="ovGlowStrength"><button type="button" data-v="weak" aria-pressed="false">弱</button><button type="button" data-v="mid" aria-pressed="true">中</button><button type="button" data-v="strong" aria-pressed="false">强</button></div></div>
+              <div class="field"><div class="t">呼吸</div><button type="button" class="sw" role="switch" aria-checked="true" id="ovBreath" aria-label="辉光呼吸"></button></div>
+              <p class="card-note">颜色与呼吸只作用于左侧缩略预览；显示/强度/位置与可见元素实时下发给覆盖层。</p>
+            </div>
+            <div class="card mt">
+              <h2>状态头</h2>
+              <div class="field" style="padding-top:0"><div class="t">显示“Prism”大字与状态胶囊</div><button type="button" class="sw" role="switch" aria-checked="true" id="ovPlate" aria-label="显示状态头"></button></div>
+              <div class="field"><div class="t">位置</div><div class="seg" id="ovPlatePos"><button type="button" data-v="top" aria-pressed="true">顶部居中</button><button type="button" data-v="bottom" aria-pressed="false">底部居中</button><button type="button" data-v="center" aria-pressed="false">正中</button></div></div>
+            </div>
+            <div class="card mt">
+              <h2>可见元素</h2>
+              <div class="checks">
+                <label class="check"><input type="checkbox" id="ovElHud" checked>遥测 HUD</label>
+                <label class="check"><input type="checkbox" id="ovElBatch" checked>批量步骤 HUD</label>
+                <label class="check"><input type="checkbox" id="ovElHl" checked>目标窗口高亮</label>
+                <label class="check"><input type="checkbox" id="ovElPlane" checked>Agent 光标</label>
+              </div>
+              <p class="card-note">遥测 HUD 默认显示；目标窗口高亮自绑定窗口起常显。</p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ───────── 关于 ───────── -->
+      <section class="page" id="page-about">
+        <h1>关于</h1>
+        <p class="sub">版本、许可与运行信息。</p>
+        <div class="card">
+          <dl class="kv">
+            <dt>版本</dt><dd class="mono" id="aboutVer">—</dd>
+            <dt>后端</dt><dd id="aboutBackend">—</dd>
+            <dt>传输</dt><dd id="aboutTransport">—</dd>
+            <dt>许可证</dt><dd>MIT</dd>
+            <dt>接口协议</dt><dd>MCP stdio · JSON-RPC 2.0</dd>
+            <dt>日志文件</dt><dd class="mono" id="aboutLogPath">—</dd>
+          </dl>
+        </div>
+        <div class="card mt">
+          <h2>运行说明</h2>
+          <p class="card-note" style="margin:0">prism-cu 桌面端 · 前端资源内嵌于 exe，随程序一起分发，不依赖外部文件。</p>
+        </div>
+      </section>
+
+    </main>
+  </div>
+</div>
+
+<div class="toast" id="toast" role="status"></div>
+
+<script>
+(function () {
+  'use strict';
+
+  var $ = function (s, r) { return (r || document).querySelector(s); };
+  var $$ = function (s, r) { return Array.prototype.slice.call((r || document).querySelectorAll(s)); };
+  function pad2(n) { return (n < 10 ? '0' : '') + n; }
+  function el(tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
+
+  /* ── IPC：window.ipc.postMessage(JSON.stringify({from:"main", ...})) ── */
+  function post(msg) {
+    try {
+      if (window.ipc && typeof window.ipc.postMessage === 'function') {
+        window.ipc.postMessage(JSON.stringify(msg));
+        return true;
+      }
+    } catch (e) { /* 非桌面宿主（本地浏览器打开）时忽略 */ }
+    return false;
+  }
+  function cmd(name, extra) {
+    var m = { from: 'main', type: 'cmd', cmd: name };
+    if (extra) for (var k in extra) { if (Object.prototype.hasOwnProperty.call(extra, k)) m[k] = extra[k]; }
+    post(m);
+  }
+
+  /* ── 提示条 ── */
+  var toastTimer = null;
+  function toast(text) {
+    var t = $('#toast');
+    if (!t) return;
+    t.textContent = text;
+    t.classList.add('is-on');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { t.classList.remove('is-on'); }, 2200);
+  }
+
+  /* ── 最近一次 state（window.__prismState 写入） ── */
+  var ST = null, lastState = false;
+  var toolsCount = 0, logsCount = 0, backendVal = '';
+  var curPage = 'overview';
+  var logFilter = 'all';
+  var upBase = { sec: 0, at: 0 };
+  var lastNotice = '', lastExportPath = '';
+
+  /* ── 字段映射 ── */
+  function mapBackend(b) {
+    if (b === 'pointer') return '真实桌面';
+    if (b === 'memory') return '内存（无真实桌面）';
+    if (b === 'unavailable') return '不可用';
+    return b ? String(b) : '—';
+  }
+  function mapTransport(t) {
+    if (t === 'stdio') return 'stdio（本机 Agent 管道）';
+    if (t === 'idle') return '等待 Agent 连接';
+    return t ? String(t) : '—';
+  }
+  function svcRunning(st) { return !!(st && st.backend && st.backend !== 'unavailable'); }
+  var SESS = {
+    idle: { label: '空闲', dot: '' },
+    active: { label: '正在操作', dot: 'primary' },
+    frozen: { label: '已急停（冻结）', dot: 'danger' },
+    stopped: { label: '已中止', dot: 'danger' },
+    takeover: { label: '用户接管', dot: 'warn' }
+  };
+  var LOG_STATUS = {
+    ok: { label: '完成', tone: 'ok' },
+    failed: { label: '失败', tone: 'warn' },
+    yielded: { label: '已让出', tone: 'warn' },
+    esc: { label: '已急停', tone: 'danger' },
+    info: { label: '记录', tone: 'idle' }
+  };
+
+  function fmtTime(at) {
+    if (at == null) return '—';
+    var d = new Date(Number(at));
+    if (isNaN(d.getTime())) return String(at);
+    return pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds());
+  }
+  function tdCell(text, cls) { var c = document.createElement('td'); if (cls) c.className = cls; c.textContent = text; return c; }
+  function tdTag(text, tone) {
+    var c = document.createElement('td');
+    var sp = document.createElement('span'); sp.className = 'tag ' + (tone || '');
+    var d = document.createElement('span'); d.className = 'dot' + (tone && tone !== 'idle' ? ' ' + tone : '');
+    sp.appendChild(d); sp.appendChild(document.createTextNode(text));
+    c.appendChild(sp);
+    return c;
+  }
+
+  /* ── 导航 ── */
+  function showPage(name) {
+    curPage = name;
+    $$('.nav').forEach(function (b) { b.setAttribute('aria-current', b.dataset.page === name ? 'page' : 'false'); });
+    $$('.page').forEach(function (p) { p.classList.toggle('is-on', p.id === 'page-' + name); });
+    var c = $('.content'); if (c) c.scrollTop = 0;
+  }
+  $$('.nav').forEach(function (b) { b.addEventListener('click', function () { showPage(b.dataset.page); }); });
+
+  /* ── 标题栏拖动 + 窗口控制（发 IPC，由 Rust 执行） ── */
+  var dragging = false;
+  var titlebar = $('#titlebar');
+  titlebar.addEventListener('mousedown', function (e) {
+    if (e.button !== 0) return;
+    var t = e.target;
+    if (t && t.closest && t.closest('button, a, input, select, textarea, .wctl')) return;
+    if (e.preventDefault) e.preventDefault();
+    dragging = true;
+    cmd('win', { action: 'drag' });
+  });
+  document.addEventListener('mouseup', function () {
+    if (!dragging) return;
+    dragging = false;
+    cmd('win', { action: 'drag_end' });
+  });
+  titlebar.addEventListener('selectstart', function (e) { e.preventDefault(); });
+  titlebar.addEventListener('dragstart', function (e) { e.preventDefault(); });
+  $$('[data-wctl]').forEach(function (b) {
+    b.addEventListener('click', function (e) {
+      if (e && e.stopPropagation) e.stopPropagation();
+      cmd('win', { action: b.dataset.wctl });
+    });
+  });
+
+  /* ── 通用开关（纯视觉） ── */
+  $$('[data-toggle]').forEach(function (b) {
+    b.addEventListener('click', function () { b.setAttribute('aria-checked', b.getAttribute('aria-checked') === 'true' ? 'false' : 'true'); });
+  });
+
+  /* ── 概览：急停 / 管理员 / 覆盖层预览 ── */
+  function isFrozen() {
+    var s = ST && ST.session;
+    return !!(s && (s.frozen || s.state === 'frozen'));
+  }
+  $('#ovStopBtn').addEventListener('click', function () {
+    if (isFrozen()) { cmd('resume'); toast('已请求恢复'); }
+    else { cmd('cancel'); toast('已请求急停'); }
+  });
+  function requestElevate(on) {
+    cmd('elevate', { on: !!on });
+    toast(on ? '已请求管理员权限启动（UAC 确认后生效）' : '已请求以普通权限重启');
+  }
+  $('#ovAuthBtn').addEventListener('click', function () { requestElevate(!(ST && ST.elevated)); });
+  $('#authSwitch').addEventListener('click', function () { requestElevate(!(ST && ST.elevated)); });
+  $('#authRestart').addEventListener('click', function () { requestElevate(false); });
+  $('#ovPreviewBtn').addEventListener('click', function () {
+    var show = !(ST && ST.overlayVisible);
+    cmd(show ? 'overlay_show' : 'overlay_hide');
+  });
+  $('#ovResetBtn').addEventListener('click', function () { cmd('overlay_reset'); toast('覆盖层已回空闲'); });
+
+  /* ── MCP 接入 ── */
+  function copyText(text) {
+    function fallback() {
+      try {
+        var ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed'; ta.style.left = '-9999px'; ta.style.top = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        var ok = document.execCommand && document.execCommand('copy');
+        document.body.removeChild(ta);
+        toast(ok ? '已复制' : '复制失败，请手动选择');
+      } catch (e) { toast('复制失败，请手动选择'); }
+    }
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      navigator.clipboard.writeText(text).then(function () { toast('已复制'); }, fallback);
+    } else fallback();
+  }
+  $('#mcpCopy').addEventListener('click', function () { copyText($('#mcpCmd').textContent); });
+  $('#mcpRescan').addEventListener('click', function () { cmd('mcp_rescan'); toast('已重新检测'); });
+
+  /* ── 操作记录 ── */
+  function logKindMatch(r) {
+    var ev = String((r && r.event) || '');
+    if (logFilter === 'all') return true;
+    if (logFilter === '状态') return /^step\./.test(ev);
+    if (logFilter === '工具') return /^batch\./.test(ev);
+    if (logFilter === '系统') return !/^step\./.test(ev) && !/^batch\./.test(ev);
+    return true;
+  }
+  function renderLogRows() {
+    var logs = (ST && Array.isArray(ST.logs)) ? ST.logs : [];
+    var rows = logs.filter(logKindMatch);
+    var tb = $('#logRows'); tb.innerHTML = '';
+    rows.forEach(function (r) {
+      var tr = document.createElement('tr');
+      tr.appendChild(tdCell(r.time || fmtTime(r.at), 'mono'));
+      tr.appendChild(tdCell(r.event != null ? String(r.event) : '—', 'mono'));
+      var st = LOG_STATUS[r.status] || { label: r.status != null ? String(r.status) : '—', tone: 'idle' };
+      tr.appendChild(tdTag(st.label, st.tone));
+      tr.appendChild(tdCell(r.elapsedMs != null ? (String(r.elapsedMs) + ' ms') : '—', 'mono num'));
+      tr.appendChild(tdCell(r.desc != null ? String(r.desc) : ''));
+      tb.appendChild(tr);
+    });
+    var empty = $('#logEmpty');
+    if (rows.length) { empty.hidden = true; }
+    else {
+      empty.hidden = false;
+      empty.textContent = lastState ? (logs.length ? '当前筛选下没有记录。' : '没有记录。') : '正在连接…';
+    }
+  }
+  $$('#logFilter button').forEach(function (b) {
+    b.addEventListener('click', function () {
+      logFilter = b.dataset.kind || 'all';
+      $$('#logFilter button').forEach(function (x) { x.setAttribute('aria-pressed', x === b ? 'true' : 'false'); });
+      renderLogRows();
+    });
+  });
+  $('#logExport').addEventListener('click', function () { cmd('log_export'); toast('已导出'); });
+  $('#logClear').addEventListener('click', function () { cmd('log_clear'); });
+
+  /* ── 覆盖层设置（overlay_conf） ── */
+  var glowColor = 'state', breathOn = true;
+  var GLOW = { state: '160, 124, 91', primary: '160, 124, 91', indigo: '91, 84, 232' };
+  var STRENGTH = { weak: ['1px', '8px'], mid: ['2px', '14px'], strong: ['3px', '22px'] };
+
+  /* 只保留配置允许的 8 个字段；缺省沿用默认配置 */
+  function normalizeConf(c) {
+    c = c || {};
+    return {
+      glow: c.glow !== false,
+      plate: c.plate !== false,
+      strength: (c.strength === 'weak' || c.strength === 'strong') ? c.strength : 'mid',
+      position: (c.position === 'bottom' || c.position === 'center') ? c.position : 'top',
+      telemetry: c.telemetry !== false,
+      batchHud: c.batchHud !== false,
+      winhl: c.winhl !== false,
+      plane: c.plane !== false
+    };
+  }
+  function segValue(sel) {
+    var b = $(sel + ' button[aria-pressed="true"]');
+    return b ? b.dataset.v : '';
+  }
+  function setSeg(sel, v) { $$(sel + ' button').forEach(function (b) { b.setAttribute('aria-pressed', b.dataset.v === v ? 'true' : 'false'); }); }
+  function uiConf() {
+    var c = normalizeConf(ST && ST.overlayConf);
+    c.glow = $('#ovGlow').getAttribute('aria-checked') === 'true';
+    c.plate = $('#ovPlate').getAttribute('aria-checked') === 'true';
+    c.strength = segValue('#ovGlowStrength') || 'mid';
+    c.position = segValue('#ovPlatePos') || 'top';
+    c.telemetry = $('#ovElHud').checked;
+    c.batchHud = $('#ovElBatch').checked;
+    c.winhl = $('#ovElHl').checked;
+    c.plane = $('#ovElPlane').checked;
+    return c;
+  }
+  function setPvEl(key, on) { var e = $('#pv [data-el="' + key + '"]'); if (e) e.classList.toggle('pv-off', !on); }
+  function applyPreview() {
+    var c = uiConf(), pv = $('#pv');
+    pv.classList.toggle('is-off', !c.glow);
+    pv.classList.toggle('is-breath', breathOn);
+    pv.style.setProperty('--glow-rgb', GLOW[glowColor] || GLOW.state);
+    pv.style.setProperty('--glow-line', STRENGTH[c.strength][0]);
+    pv.style.setProperty('--glow-spread', STRENGTH[c.strength][1]);
+    var pl = $('#pvPlate');
+    pl.dataset.pos = c.position;
+    pl.classList.toggle('pv-off', !c.plate);
+    setPvEl('hud', c.telemetry);
+    setPvEl('batch', c.batchHud);
+    setPvEl('hl', c.winhl);
+    setPvEl('plane', c.plane);
+  }
+  function sendConf() { applyPreview(); cmd('overlay_conf', { conf: uiConf() }); }
+  function syncOverlayControls(conf) {
+    conf = normalizeConf(conf);
+    $('#ovGlow').setAttribute('aria-checked', conf.glow ? 'true' : 'false');
+    $('#ovPlate').setAttribute('aria-checked', conf.plate ? 'true' : 'false');
+    $('#ovBreath').setAttribute('aria-checked', breathOn ? 'true' : 'false');
+    $('#ovElHud').checked = conf.telemetry;
+    $('#ovElBatch').checked = conf.batchHud;
+    $('#ovElHl').checked = conf.winhl;
+    $('#ovElPlane').checked = conf.plane;
+    setSeg('#ovGlowStrength', conf.strength);
+    setSeg('#ovPlatePos', conf.position);
+    setSeg('#ovGlowColor', glowColor);
+    applyPreview();
+  }
+  function bindSeg(sel, onPick, sends) {
+    $$(sel + ' button').forEach(function (b) {
+      b.addEventListener('click', function () {
+        $$(sel + ' button').forEach(function (x) { x.setAttribute('aria-pressed', x === b ? 'true' : 'false'); });
+        onPick(b.dataset.v);
+        if (sends) sendConf(); else applyPreview();
+      });
+    });
+  }
+  function bindSwitch(sel, onPick, sends) {
+    var b = $(sel);
+    b.addEventListener('click', function () {
+      var next = b.getAttribute('aria-checked') !== 'true';
+      b.setAttribute('aria-checked', next ? 'true' : 'false');
+      onPick(next);
+      if (sends) sendConf(); else applyPreview();
+    });
+  }
+  bindSeg('#ovGlowColor', function (v) { glowColor = v; }, false);
+  bindSeg('#ovGlowStrength', function () {}, true);
+  bindSeg('#ovPlatePos', function () {}, true);
+  bindSwitch('#ovGlow', function () {}, true);
+  bindSwitch('#ovPlate', function () {}, true);
+  bindSwitch('#ovBreath', function (on) { breathOn = on; }, false);
+  ['#ovElHud', '#ovElBatch', '#ovElHl', '#ovElPlane'].forEach(function (id) {
+    $(id).addEventListener('change', function () { sendConf(); });
+  });
+
+  /* ── 渲染：state → 页面 ── */
+  function renderGlobal() {
+    var run = svcRunning(ST);
+    $('#railDot').className = 'dot ' + (run ? 'ok' : 'danger');
+    $('#railSvc').textContent = run ? '服务运行中' : '服务已停止';
+    $('#railVer').textContent = ST.version ? ('v' + ST.version) : 'v—';
+  }
+
+  function paintUptime() {
+    var sec = upBase.sec + Math.floor((performance.now() - upBase.at) / 1000);
+    if (!isFinite(sec) || sec < 0) sec = 0;
+    var h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+    $('#ovUptime').textContent = pad2(h) + ':' + pad2(m) + ':' + pad2(s);
+  }
+
+  function renderOverview() {
+    var s = ST.session || {};
+    var logs = Array.isArray(ST.logs) ? ST.logs : [];
+    var run = svcRunning(ST);
+
+    $('#ovSvcDot').className = 'dot ' + (run ? 'ok' : 'danger');
+    $('#ovSvcText').textContent = run ? '运行中' : '已停止';
+    $('#ovBackend').textContent = mapBackend(ST.backend);
+    $('#ovTransport').textContent = mapTransport(ST.transport);
+    upBase = { sec: Math.max(0, Number(ST.uptimeSec) || 0), at: performance.now() };
+    paintUptime();
+
+    var ss = SESS[s.state] || { label: s.state ? String(s.state) : '—', dot: '' };
+    $('#ovSessDot').className = 'dot' + (ss.dot ? ' ' + ss.dot : '');
+    $('#ovSessText').textContent = ss.label;
+    $('#ovLastDesc').textContent = s.lastDesc ? String(s.lastDesc) : '无';
+    $('#ovSteps').textContent = String(s.stepsThisTurn != null ? s.stepsThisTurn : 0);
+    $('#ovElapsed').textContent = s.lastElapsedMs != null ? (String(s.lastElapsedMs) + ' ms') : '—';
+
+    var frozen = !!s.frozen || s.state === 'frozen';
+    $('#ovStopDot').className = 'dot' + (frozen ? ' danger' : '');
+    $('#ovStopText').textContent = frozen ? '已冻结' : '未触发';
+    var stopBtn = $('#ovStopBtn');
+    stopBtn.textContent = frozen ? '确认恢复' : '模拟急停';
+    stopBtn.className = 'btn ' + (frozen ? 'btn--primary' : 'btn--danger');
+
+    var elv = !!ST.elevated;
+    $('#ovAuth').textContent = elv ? '管理员' : '普通用户';
+    $('#ovAuthDesc').textContent = elv ? '当前以管理员身份运行；关闭后以普通权限重启。' : '开启后由你确认 Windows 提权提示，重启后生效。';
+    $('#ovAuthBtn').textContent = elv ? '以普通权限重启' : '开启管理员模式';
+    $('#ovPreviewBtn').textContent = ST.overlayVisible ? '关闭预览' : '打开预览';
+
+    var tb = $('#ovRecent'); tb.innerHTML = '';
+    var recent = logs.slice(-6).reverse();
+    if (!recent.length) {
+      var tr0 = document.createElement('tr');
+      var c0 = document.createElement('td'); c0.colSpan = 4; c0.className = 'placeholder'; c0.textContent = '没有记录';
+      tr0.appendChild(c0); tb.appendChild(tr0);
+    } else {
+      recent.forEach(function (r) {
+        var tr = document.createElement('tr');
+        tr.appendChild(tdCell(r.time || fmtTime(r.at), 'mono'));
+        tr.appendChild(tdCell(r.event != null ? String(r.event) : '—', 'mono'));
+        tr.appendChild(tdCell(r.desc != null ? String(r.desc) : ''));
+        tr.appendChild(tdCell(r.elapsedMs != null ? (String(r.elapsedMs) + ' ms') : '—', 'mono num'));
+        tb.appendChild(tr);
+      });
+    }
+  }
+
+  function renderTools(tools) {
+    var box = $('#tools'); box.innerHTML = '';
+    if (!tools.length) {
+      var p = el('p', 'card-note', '尚未收到工具清单。'); p.style.margin = '0'; box.appendChild(p);
+      return;
+    }
+    var groups = [
+      { name: '语义工具', items: [] },
+      { name: '兼容工具', items: [] },
+      { name: '其他工具', items: [] }
+    ];
+    tools.forEach(function (t) {
+      if (!t) return;
+      var name = t.name != null ? String(t.name) : '';
+      if (!name) return;
+      var desc = t.desc != null ? String(t.desc) : '';
+      var idx = name.indexOf('prism-') === 0 ? 0 : 1;
+      groups[idx].items.push({ name: name, desc: desc });
+    });
+    groups.forEach(function (g) {
+      if (!g.items.length) return;
+      var wrap = document.createElement('div'); wrap.className = 'toolgroup';
+      wrap.appendChild(el('h3', '', g.name + '（' + g.items.length + '）'));
+      var grid = document.createElement('div'); grid.className = 'tools';
+      g.items.forEach(function (it) {
+        var row = document.createElement('div'); row.className = 'tool';
+        row.title = it.name + (it.desc ? ' · ' + it.desc : '');
+        row.appendChild(el('span', 'n', it.name));
+        row.appendChild(el('span', 'd', it.desc || '—'));
+        grid.appendChild(row);
+      });
+      wrap.appendChild(grid);
+      box.appendChild(wrap);
+    });
+  }
+
+  function renderMcp() {
+    var s = ST.session || {};
+    var tools = Array.isArray(ST.tools) ? ST.tools : [];
+    toolsCount = tools.length;
+    $('#toolCount').textContent = String(tools.length);
+    var exePath = ST.exePath ? String(ST.exePath) : '';
+    $('#mcpCmd').textContent = exePath ? ('"' + exePath + '"') : 'prism-cu.exe';
+
+    var body = $('#mcpClients'); body.innerHTML = '';
+    var client = s.mcpClient ? String(s.mcpClient) : '';
+    if (client) {
+      var tr = document.createElement('tr');
+      tr.appendChild(tdCell(client));
+      tr.appendChild(tdTag('已连接', 'ok'));
+      tr.appendChild(tdCell('stdio', 'mono'));
+      tr.appendChild(tdCell(String(tools.length), 'mono num'));
+      body.appendChild(tr);
+    } else {
+      var tr0 = document.createElement('tr');
+      var c0 = document.createElement('td'); c0.colSpan = 4; c0.className = 'placeholder';
+      c0.textContent = '当前无外部客户端（由 Agent 以 stdio 启动时自动连接）';
+      tr0.appendChild(c0); body.appendChild(tr0);
+    }
+    renderTools(tools);
+  }
+
+  function renderAuth() {
+    var elv = !!ST.elevated;
+    $('#authLevel').textContent = elv ? '管理员（已提权）' : '普通用户';
+    $('#authDesc').textContent = elv ? '已开启管理员模式；关闭后以普通权限重启。' : '开启后由你确认 Windows 提权提示；关闭后以普通权限重启。';
+    $('#authSwitch').setAttribute('aria-checked', elv ? 'true' : 'false');
+    $$('#authSteps li').forEach(function (li) {
+      var n = Number(li.dataset.step);
+      li.classList.toggle('is-done', elv && n <= 3);
+      li.classList.toggle('is-now', elv ? n === 4 : n === 1);
+    });
+    $('#authRestartRow').hidden = !elv;
+  }
+
+  function renderLog() {
+    var logs = Array.isArray(ST.logs) ? ST.logs : [];
+    logsCount = logs.length;
+    $('#logCount').textContent = String(logs.length);
+    $('#logPath').textContent = ST.logPath ? String(ST.logPath) : '—';
+    renderLogRows();
+  }
+
+  function renderOverlayPage() {
+    syncOverlayControls(ST.overlayConf);
+    var desc = '';
+    if (ST.overlayPreview) desc = ST.overlayPreview.desc || ST.overlayPreview.state || '';
+    if (!desc && ST.session && ST.session.lastDesc) desc = ST.session.lastDesc;
+    $('#pvDesc').textContent = desc || '正在操作……';
+  }
+
+  function renderAbout() {
+    $('#aboutVer').textContent = ST.version ? String(ST.version) : '—';
+    $('#aboutBackend').textContent = mapBackend(ST.backend);
+    $('#aboutTransport').textContent = mapTransport(ST.transport);
+    $('#aboutLogPath').textContent = ST.logPath ? String(ST.logPath) : '—';
+  }
+
+  function render() {
+    if (!ST) return;
+    backendVal = ST.backend ? String(ST.backend) : '';
+    renderGlobal();
+    renderOverview();
+    renderMcp();
+    renderAuth();
+    renderLog();
+    renderOverlayPage();
+    renderAbout();
+    if (ST.notice) {
+      var notice = String(ST.notice);
+      if (notice !== lastNotice) { lastNotice = notice; toast(notice); }
+    } else {
+      lastNotice = '';
+    }
+    if (ST.exportPath) {
+      var ex = String(ST.exportPath);
+      if (ex !== lastExportPath) { lastExportPath = ex; toast('已导出到 ' + ex); }
+    }
+  }
+
+  /* ── 桥（挂到 window，供 Rust evaluate_script 调用 / 自检） ── */
+
+  /* 状态推送：完整 state 对象（也接受 JSON 字符串） */
+  window.__prismState = function (state) {
+    if (typeof state === 'string') { try { state = JSON.parse(state); } catch (e) { return false; } }
+    if (!state || typeof state !== 'object') return false;
+    ST = state;
+    lastState = true;
+    render();
+    return true;
+  };
+
+  /* Rust 侧的主动提示 */
+  window.__prismToast = function (text) { if (text != null) toast(String(text)); };
+
+  /* 自检信息：lastState 为最近一次收到的 state 对象（未收到时为 null），backend 同时在顶层给出 */
+  window.__prismDebug = function () {
+    return JSON.stringify({
+      ready: true,
+      page: curPage,
+      toolsCount: toolsCount,
+      logsCount: logsCount,
+      logsReceived: logsCount,
+      backend: backendVal,
+      hasState: lastState,
+      lastState: ST
+    });
+  };
+
+  /* ── 初始化：默认预览 + 就绪握手 ── */
+  setInterval(function () { if (lastState) paintUptime(); }, 1000);
+  applyPreview();
+  try {
+    if (window.ipc && typeof window.ipc.postMessage === 'function') {
+      window.ipc.postMessage(JSON.stringify({ from: 'main', type: 'ready' }));
+    }
+  } catch (e) { /* 非桌面宿主忽略 */ }
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,109 @@
+/* prism-cu 前端设计原型 · 共享设计令牌
+   取值来源：prism-cu 前端规格 v1.0 表 7（snow 色板）与表 8（间距 / 圆角 / 阴影 / 动效 / 字体）。
+   辉光层与状态头为本设计新增，属规格修订项，见 README.md。 */
+
+@font-face {
+  font-family: "Allison";
+  src: url("fonts/Allison-Regular.ttf") format("truetype");
+  font-display: swap;
+}
+
+:root {
+  /* ── 色板 snow（唯一保留的米白单版） ── */
+  --desk: #FBF7F0;            /* 被操作桌面与舞台底色 */
+  --chassis: #F5EFE4;         /* 外壳与侧栏 */
+  --sheet: #FFFCF7;           /* 纸面：卡片、窗口、纸飞机填充
+                                 （规格原文写作 #FFFFFCF7，与悬浮面 rgba(255,252,247,.86) 一致，按 #FFFCF7 采用） */
+  --surface-2: #EFE5D7;       /* 按钮、次级块 */
+  --line: #E4D7C5;            /* 分隔线 */
+  --line-strong: #D2BEA6;     /* 强边 */
+  --ink: #2C241C;             /* 正文 */
+  --ink-2: #5C4E40;           /* 次文本 */
+  --ink-3: #8A7A68;           /* 弱文本 */
+  --primary: #A07C5B;         /* 主色 */
+  --primary-deep: #7E5E43;    /* 深主色 */
+  --primary-wash: rgba(160, 124, 91, .12);   /* 主色底 */
+  --warn: #B08A4A;            /* 警示色 */
+  --danger: #C45C5C;          /* 危险色 */
+  --ok: #4E8A70;              /* 成功色 */
+  --float: rgba(255, 252, 247, .86);         /* 悬浮面 */
+  --float-line: rgba(160, 124, 91, .22);     /* 悬浮描边 */
+  --inverse: #3A2E24;         /* 反色底 */
+  --inverse-ink: #FFF9F0;     /* 反色字 */
+  --selected: #F1E6D8;        /* 选中 */
+
+  /* 仅用于辉光颜色对比演示的规格外色值，不进入正式色板 */
+  --prism-indigo: #5B54E8;
+
+  /* ── 间距阶梯 4 / 8 / 16 / 24 / 32 ── */
+  --s1: 4px;
+  --s2: 8px;
+  --s3: 16px;
+  --s4: 24px;
+  --s5: 32px;
+
+  /* ── 圆角三档 ── */
+  --r-card: 12px;   /* 面与卡片 */
+  --r-ctl: 5px;     /* 控件、胶囊、符号块、标签 */
+  --r-dot: 50%;     /* 圆点 */
+
+  /* ── 单档阴影 ── */
+  --shadow: 0 28px 72px -24px rgba(0, 0, 0, .16);
+
+  /* ── 动效两档，一条缓出曲线 ── */
+  --dur: 160ms;
+  --dur-l: 220ms;
+  --ease: cubic-bezier(.22, .61, .36, 1);
+
+  /* ── 字体 ── */
+  --script: "Allison", "Segoe Script", cursive;   /* Prism 手写体：与 prism 现有 wordmark 同一套 */
+  --font: "Inter", "PingFang SC", "Source Han Sans SC", "Microsoft YaHei", system-ui, sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+
+  /* ── 辉光层（本设计新增） ── */
+  --glow-rgb: 160, 124, 91;   /* 随状态切换：主色 / 警示 / 危险 / 成功 */
+  --glow-line: 3px;           /* 边框线宽 */
+  --glow-spread: 28px;        /* 向内柔光半径 */
+  --glow-strength: 1;         /* 强度系数 0.6 / 1 / 1.4 */
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  height: 100%;
+}
+
+body {
+  background: var(--desk);
+  color: var(--ink);
+  font: 12px/1.6 var(--font);
+  -webkit-font-smoothing: antialiased;
+}
+
+.mono {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+
+button {
+  font: inherit;
+  color: inherit;
+}
+
+a {
+  color: var(--primary-deep);
+}
+
+:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: .01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: .01ms !important;
+  }
+}
