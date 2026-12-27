@@ -198,16 +198,31 @@ fn type_key_normalizes_chords_and_rejects_sequences() {
 }
 
 #[test]
-fn type_text_verify_requires_a_focused_field() {
+fn type_text_verify_zero_focus_uses_backend_and_expect_checks() {
     let server = server();
     call_ok(&server, "prism-look", json!({}));
+    // 零焦点插入符 / WM_PASTE 路径由后端内部写后读回校验；
+    // 快照无 focusedValue 时不因缺焦点值误报失败。
     let typed = call_ok(
         &server,
         "prism-type", json!({  "text": "无焦点" }),
     );
     assert_eq!(
-        typed["verify"]["ok"], false,
-        "没有焦点字段时不得报告输入成功"
+        typed["verify"]["ok"], true,
+        "后端确认写入成功且无焦点快照时校验应通过：{typed}"
+    );
+
+    // 显式 expect 预期校验在无焦点时依然严格生效。
+    let mismatched = call_ok(
+        &server,
+        "prism-type", json!({
+            "text": "无焦点",
+            "expect": { "textContains": "快照里不存在的预期文本" }
+        }),
+    );
+    assert_eq!(
+        mismatched["verify"]["ok"], false,
+        "无焦点时显式 expect 不满足仍须报告失败：{mismatched}"
     );
 }
 

@@ -182,6 +182,26 @@ fn close_set(win: &WinSet) {
     }
 }
 
+
+fn describe_point_owner(px: i32, py: i32) -> String {
+    unsafe {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetAncestor, GetWindowTextW, GetWindowThreadProcessId, WindowFromPoint, GA_ROOT,
+        };
+        let hit = WindowFromPoint(windows::Win32::Foundation::POINT { x: px, y: py });
+        if hit.0.is_null() {
+            return "null".into();
+        }
+        let root = GetAncestor(hit, GA_ROOT);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(root, Some(&mut pid));
+        let mut buf = [0u16; 128];
+        let n = GetWindowTextW(root, &mut buf);
+        let title = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+        format!("hit={:?} root={:?} pid={} title={title:?}", hit.0, root.0, pid)
+    }
+}
+
 fn center_px(hwnd_id: u64) -> (i32, i32) {
     let mut r = RECT::default();
     unsafe { GetWindowRect(to_hwnd(hwnd_id), &mut r).unwrap() };
@@ -423,7 +443,8 @@ fn clicks_and_typing_never_steal_foreground_or_input_focus() {
         let (px, py) = dip_to_px(dx, dy, scale);
         assert!(
             prism_cu::uia::point_belongs_to_root(target.root, px, py, pid),
-            "阶段一{label}点位 ({px},{py}) 未被目标窗口占据，无法验证真鼠标免激活路径"
+            "阶段一{label}点位 ({px},{py}) 未被目标窗口占据（实际命中窗口详情：{}），无法验证真鼠标免激活路径",
+            describe_point_owner(px, py)
         );
     }
 
