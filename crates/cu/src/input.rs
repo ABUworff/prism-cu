@@ -422,34 +422,28 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
         if kbd.vkCode == VK_ESCAPE.0 as u32 || kbd.dwExtraInfo == PRISM_EXTRA_INFO {
             return CallNextHookEx(None, code, wparam, lparam);
         }
-        let active = LOCAL_GUARD_PTR.with(|slot| {
+        let is_user_stashed = LOCAL_GUARD_PTR.with(|slot| {
             let ptr = slot.get() as *const GuardShared;
             if ptr.is_null() {
                 false
             } else {
-                (*ptr).active.load(Ordering::SeqCst)
-            }
-        });
-        if !active {
-            return CallNextHookEx(None, code, wparam, lparam);
-        }
-        let msg = wparam.0 as u32;
-        let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
-        let extended = (kbd.flags.0 & 0x01) != 0;
-        let key = StashedKey {
-            vk: kbd.vkCode as u16,
-            extended,
-            is_up,
-        };
-        LOCAL_GUARD_PTR.with(|slot| {
-            let ptr = slot.get() as *const GuardShared;
-            if !ptr.is_null() {
-                if let Ok(mut buf) = (*ptr).buffer.try_lock() {
-                    buf.push(key);
+                // 在同一把锁内完成「检查 active → 入队」，与停止阶段的「检查空队列 → 关闭 active」严格互斥，
+                // 保证既不漏键、也不与重放键乱序。
+                let mut buf = (*ptr).buffer.lock().unwrap_or_else(|p| p.into_inner());
+                if !(*ptr).active.load(Ordering::SeqCst) {
+                    false
+                } else {
+                    let msg = wparam.0 as u32;
+                    buf.push(StashedKey {
+                        vk: kbd.vkCode as u16,
+                        extended: (kbd.flags.0 & 0x01) != 0,
+                        is_up: msg == WM_KEYUP || msg == WM_SYSKEYUP,
+                    });
+                    true
                 }
             }
         });
-        LRESULT(1)
+        if is_user_stashed { LRESULT(1) } else { CallNextHookEx(None, code, wparam, lparam) }
     }
 }
 
@@ -495,7 +489,19 @@ impl KeyboardGuard {
                 }
                 std::thread::sleep(Duration::from_millis(2));
             }
-            thread_shared.active.store(false, Ordering::SeqCst);
+            // 锁保护排空协议：只要还有暂存键就循环重放；直到在锁内确认队列为空才关闭 active（放行直通），
+            // 最后卸载钩子。重放键带 PRISM_EXTRA_INFO 会被回调直接放行，不会再次入队。
+            loop {
+                let batch = {
+                    let mut buf = thread_shared.buffer.lock().unwrap_or_else(|p| p.into_inner());
+                    if buf.is_empty() {
+                        thread_shared.active.store(false, Ordering::SeqCst);
+                        break;
+                    }
+                    std::mem::take(&mut *buf)
+                };
+                replay_stashed(&batch);
+            }
             let _ = UnhookWindowsHookEx(hook);
             LOCAL_GUARD_PTR.with(|slot| slot.set(0));
         });
@@ -511,25 +517,19 @@ impl KeyboardGuard {
         }
     }
 
-    /// 停止拦截并卸载钩子，返回拦截期间暂存的用户物理键序列。
-    fn stop_and_take_keys(&mut self) -> Vec<StashedKey> {
-        self.shared.active.store(false, Ordering::SeqCst);
+    /// 请求守护线程退出：线程内完成「停暂存 → 卸钩子 → 立即重放」，返回后钩子已完全卸载。
+    fn stop_and_join(&mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
-        let mut buf = match self.shared.buffer.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        std::mem::take(&mut *buf)
     }
 }
 
 impl Drop for KeyboardGuard {
     fn drop(&mut self) {
         if self.handle.is_some() {
-            let _ = self.stop_and_take_keys();
+            self.stop_and_join();
         }
     }
 }
@@ -605,7 +605,8 @@ where
     let mut guard = KeyboardGuard::start();
     let result = body();
     std::thread::sleep(Duration::from_millis(settle_ms));
-    let stashed = guard.stop_and_take_keys();
+    // 在钩子仍在岗时先归还用户前台与焦点子控件：归还途中产生的用户物理键继续被暂存，
+    // 不会在「已卸载钩子、目标仍在前台」的时间缝隙里漏进目标窗口。
     if let Some(prev) = prev_fg.filter(|id| *id != 0) {
         if unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }
             != windows::Win32::Foundation::HWND(prev as *mut core::ffi::c_void)
@@ -617,7 +618,6 @@ where
             let _ = crate::uia::focus_hwnd_by_id(fh);
         }
         std::thread::sleep(Duration::from_millis(10));
-        // 重放前二次确认前台仍是用户窗口（防止守护归还期间被其它窗口抢占而把用户按键发错地方）。
         if unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }
             != windows::Win32::Foundation::HWND(prev as *mut core::ffi::c_void)
         {
@@ -629,7 +629,8 @@ where
             }
         }
     }
-    replay_stashed(&stashed);
+    // 前台与焦点就位后停止守护；守护线程在同一上下文内卸载钩子并立即重放暂存键。
+    guard.stop_and_join();
     result
 }
 

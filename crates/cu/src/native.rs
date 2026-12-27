@@ -208,11 +208,6 @@ mod windows_impl {
             self.pinned.or(self.binding)
         }
 
-        /// 非后台键盘输入的前台准备：防抢模式下目标不在前台时自动激活目标窗口。
-        fn ensure_foreground(&mut self) -> CuResult<()> {
-            self.ensure_target_foreground()
-        }
-
         /// 真实鼠标瞬时借道：借用前台执行真鼠标输入后归还光标与用户原前台窗口。
         fn with_real_pointer<T>(
             &mut self,

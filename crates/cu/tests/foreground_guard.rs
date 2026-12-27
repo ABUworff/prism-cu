@@ -355,3 +355,123 @@ fn native_keyboard_guard_stashes_user_keys_and_replays_to_user_window() {
         let _ = DestroyWindow(HWND(user_win.hwnd as *mut core::ffi::c_void));
     }
 }
+
+/// 硬件级并发压测（需显式 --ignored 运行，运行期间请让出键盘鼠标以免真人按键混入测试窗口）。
+/// 模拟用户持续敲物理键的同时，agent 对另一窗口做 pointer 点击 / 打字 / 组合键借道，
+/// 验证模拟键按序到达用户窗口、目标窗口零串入、agent 任务全部完成。
+#[test]
+#[ignore]
+fn native_concurrent_user_typing_survives_agent_borrows_without_loss_or_cross_talk() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
+
+    let _serial = NATIVE_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let user_win = spawn_window("ConcU", 60, 100);
+    let target = spawn_window("ConcT", 720, 100);
+    let scale = prism_cu::uia::dpi_scale(target.hwnd);
+    let scale_px = |v: i32| (f64::from(v) * scale).round() as i32;
+    let (bx, by) = center_dip(target.button, scale);
+    let (ex, ey) = center_dip(target.edit, scale);
+
+    let mut session = prism_cu::Session::new(Box::new(
+        prism_cu::native::NativeDesktop::new().unwrap(),
+    ));
+    session
+        .attach(std::process::id(), Some(target.hwnd), false)
+        .expect("attach target");
+
+    assert!(prism_cu::uia::force_foreground_window(user_win.hwnd));
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(prism_cu::uia::focus_hwnd_by_id(user_win.edit));
+    std::thread::sleep(Duration::from_millis(30));
+    assert_eq!(
+        unsafe { GetForegroundWindow() },
+        HWND(user_win.hwnd as *mut core::ffi::c_void)
+    );
+
+    let sent = Arc::new(AtomicUsize::new(0));
+    let stop_sim = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sim_handle = {
+        let sent = Arc::clone(&sent);
+        let stop_sim = Arc::clone(&stop_sim);
+        std::thread::spawn(move || {
+            let vks = [u16::from(b'B'), u16::from(b'C'), u16::from(b'F'), u16::from(b'G')];
+            let mut i = 0usize;
+            while !stop_sim.load(Ordering::SeqCst) {
+                send_simulated_user_key(vks[i % vks.len()]);
+                sent.fetch_add(1, Ordering::SeqCst);
+                i += 1;
+                std::thread::sleep(Duration::from_millis(32));
+            }
+        })
+    };
+
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let before_clicks = BUTTON_CLICKS.load(Ordering::SeqCst);
+    let mut agent_ok = 0usize;
+    let mut agent_total = 0usize;
+    for _round in 0..4 {
+        let actions = [
+            (Action::Click {
+                target: Target::Point { x: scale_px(bx), y: scale_px(by) },
+                button: MouseButton::Left,
+            }, ModeHint::Pointer),
+            (Action::Click {
+                target: Target::Point { x: scale_px(ex), y: scale_px(ey) },
+                button: MouseButton::Left,
+            }, ModeHint::Pointer),
+            (Action::Type { text: "Q".to_string() }, ModeHint::Pointer),
+            (Action::Key { keys: "right".to_string() }, ModeHint::Auto),
+        ];
+        for (act, mode) in actions {
+            agent_total += 1;
+            if rt.block_on(session.run_action(act, StepOptions { mode, ..Default::default() })).is_ok() {
+                agent_ok += 1;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
+    std::thread::sleep(Duration::from_millis(150));
+    stop_sim.store(true, Ordering::SeqCst);
+    sim_handle.join().unwrap();
+    std::thread::sleep(Duration::from_millis(150));
+
+    let user_text = edit_text(user_win.edit);
+    let target_text = edit_text(target.edit);
+    let fg_end = unsafe { GetForegroundWindow() };
+    let clicks_delta = BUTTON_CLICKS.load(Ordering::SeqCst) - before_clicks;
+
+    unsafe {
+        let _ = DestroyWindow(HWND(target.hwnd as *mut core::ffi::c_void));
+        let _ = DestroyWindow(HWND(user_win.hwnd as *mut core::ffi::c_void));
+    }
+
+    let total_sent = sent.load(Ordering::SeqCst);
+    // 期望循环序列的有序贪心子序列匹配：滤掉真人偶然敲入的少量杂字后，精确检验模拟键的相对顺序与数量。
+    let seq = ['b', 'c', 'f', 'g'];
+    let mut expect_pos = 0usize;
+    for ch in user_text.chars() {
+        if expect_pos < total_sent && ch == seq[expect_pos % 4] {
+            expect_pos += 1;
+        }
+    }
+    let missed = total_sent.saturating_sub(expect_pos);
+    eprintln!(
+        "[conc] agent_ok={}/{} sim_sent={} matched_in_order={} missed={} leaked_to_target={} fg_is_user={}",
+        agent_ok, agent_total, total_sent, expect_pos, missed,
+        target_text.chars().filter(|c| matches!(c, 'b' | 'c' | 'f' | 'g')).count(),
+        fg_end == HWND(user_win.hwnd as *mut core::ffi::c_void),
+    );
+
+    assert_eq!(agent_ok, agent_total, "agent 前台动作应全部成功");
+    assert_eq!(fg_end, HWND(user_win.hwnd as *mut core::ffi::c_void));
+    assert!(
+        !target_text.contains(['b', 'c', 'f', 'g']),
+        "模拟用户物理键不得串入 agent 目标窗口，目标文本：{target_text:?}"
+    );
+    assert!(
+        missed <= (total_sent / 20).max(3),
+        "模拟用户键按序到达数 {} 低于发送数 {}（丢失/乱序 {} 个）；user_text={:?}", expect_pos, total_sent, missed, user_text
+    );
+    assert!(clicks_delta >= 4);
+}
