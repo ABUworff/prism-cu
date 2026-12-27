@@ -13,6 +13,7 @@ use tao::window::{Icon, Window, WindowBuilder, WindowId};
 use wry::{WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows};
 
 use crate::assets;
+use crate::coord;
 use crate::selftest::{self, Phase, Selftest};
 use crate::state::{self, AppState};
 use crate::win;
@@ -23,6 +24,8 @@ pub enum UserEvent {
     Ipc { from_main: bool, body: String },
     Backend { backend: String, tools: Vec<String> },
     Debug { which: String, value: String },
+    /// 其它 `prism-cu` 实例声明正在使用辉光（载荷为对方 PID），本实例立即让出屏幕辉光。
+    GlowClaimedBy(u32),
 }
 
 pub struct Flags {
@@ -53,6 +56,8 @@ pub struct App {
     demo_started: bool,
     demo_round: u64,
     demo_last: Instant,
+    glow_lit: bool,
+    last_glow_claim: Option<Instant>,
 }
 
 const STATE_THROTTLE_MS: u64 = 100;
@@ -182,6 +187,8 @@ impl App {
             demo_started: false,
             demo_round: 0,
             demo_last: Instant::now(),
+            glow_lit: false,
+            last_glow_claim: None,
         }
     }
 
@@ -358,6 +365,7 @@ impl App {
             .with_always_on_top(true)
             .with_skip_taskbar(true)
             .with_focusable(false)
+            .with_focused(false)
             .with_resizable(false)
             .with_drag_and_drop(false)
             .with_visible(false)
@@ -433,6 +441,7 @@ impl App {
                 self.mark_dirty();
             }
             UserEvent::Event(ev) => self.on_cu_event(ev),
+            UserEvent::GlowClaimedBy(pid) => self.yield_glow_to(pid),
             UserEvent::Ipc { from_main, body } => self.on_ipc(from_main, &body),
             UserEvent::Debug { which, value } => {
                 if self.selftest.is_some() {
@@ -495,7 +504,41 @@ impl App {
     }
 
     /// CU 事件 → 覆盖层（`__prismFeed`）＋ 状态机/日志 ＋ 首个事件确保覆盖层可见。
+    /// 其它实例接管全局辉光时，本地只收起辉光环/动作层并隐藏覆盖层窗口；
+    /// 不发 `session.end` 到 `@@event`，避免误标本会话结束或改写主窗口会话状态。
+    fn yield_glow_to(&mut self, pid: u32) {
+        if self.flags.selftest || pid == 0 || pid == std::process::id() || !self.glow_lit {
+            return;
+        }
+        self.glow_lit = false;
+        win::trace(&format!("辉光让位给实例 pid={pid}"));
+        self.eval_overlay("try{window.__prismYieldGlow&&window.__prismYieldGlow();}catch(e){}");
+        if !self.flags.selftest {
+            self.show_overlay(false);
+        }
+    }
+
     fn on_cu_event(&mut self, ev: Value) {
+        let name = ev.get("event").and_then(Value::as_str).unwrap_or("");
+        let claims_glow = matches!(
+            name,
+            "session.start" | "step.begin" | "batch.begin" | "batch.step" | "element.fallback"
+        );
+        if claims_glow {
+            self.glow_lit = true;
+            // 广播节流（300ms）：prism-batch 高频子步不会刷爆全局广播。
+            let now = Instant::now();
+            let due = self
+                .last_glow_claim
+                .map(|at| now.duration_since(at).as_millis() >= 300)
+                .unwrap_or(true);
+            if due && !self.flags.selftest {
+                self.last_glow_claim = Some(now);
+                coord::claim_glow();
+            }
+        } else if matches!(name, "session.end" | "step.yielded") {
+            self.glow_lit = false;
+        }
         if self.overlay_ready && self.overlay_view.is_some() {
             let js = selftest::feed_js(&ev);
             self.eval_overlay(&js);
@@ -620,9 +663,10 @@ impl App {
 
     fn show_overlay(&mut self, show: bool) {
         if let Some(win) = &self.overlay_window {
-            win.set_visible(show);
+            // 不走 tao set_visible：避免 SW_SHOW 激活覆盖层以及 tao 回写窗口样式；
+            // 直接用 SW_SHOWNOACTIVATE / SW_HIDE 保证显示覆盖层也不抢用户前台。
+            win::set_overlay_visible_noactivate(win.hwnd(), show);
             if show {
-                // tao 的 set_visible 会把 WS_CAPTION/WS_SYSMENU 写回 GWL_STYLE，这里同步强制去掉。
                 let (x, y, w, h) = self.overlay_mon_rect;
                 win::enforce_overlay_frameless(win.hwnd(), x, y, w, h);
             }

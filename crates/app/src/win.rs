@@ -134,6 +134,21 @@ pub fn enforce_overlay_frameless(hwnd: isize, x: i32, y: i32, w: i32, h_px: i32)
     }
 }
 
+/// 覆盖层显隐：显示一律用 SW_SHOWNOACTIVATE，隐藏用 SW_HIDE，绝不激活或抢走前台焦点。
+pub fn set_overlay_visible_noactivate(hwnd: isize, show: bool) {
+    use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE, SW_SHOWNOACTIVATE};
+    if hwnd == 0 {
+        return;
+    }
+    let h = HWND(hwnd as *mut c_void);
+    if show {
+        apply_overlay_styles(h);
+    }
+    unsafe {
+        let _ = ShowWindow(h, if show { SW_SHOWNOACTIVATE } else { SW_HIDE });
+    }
+}
+
 /// 自检探针：返回 `(是否带 WS_CAPTION, 外框矩形 l,t,r,b, 客户区原点 x,y)`。
 pub fn overlay_frame_probe(hwnd: isize) -> (bool, (i32, i32, i32, i32), (i32, i32)) {
     use windows::Win32::Foundation::{POINT, RECT};

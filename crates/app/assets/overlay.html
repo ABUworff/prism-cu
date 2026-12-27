@@ -1594,6 +1594,19 @@ return { CURSOR_SVG: CURSOR_SVG, CURSOR_HOT: CURSOR_HOT, CURSOR_ORDER: CURSOR_OR
     return true;
   };
 
+  /* 多实例辉光协调：其它 prism-cu 实例接管全局辉光时，本地立即收起辉光环与动作层，
+     不改 ENG 会话状态机、不弹结束文案；返回当前辉光环是否已关闭。 */
+  window.__prismYieldGlow = function () {
+    stopGlowRing(true);
+    hideAction();
+    showBatch(0, 0, null);
+    showWinhl(null);
+    showPlane(false);
+    showTelemetry(false);
+    setPlate(null);
+    return !ringActive;
+  };
+
   /* 自检用调试信息 */
   window.__prismDebug = function () {
     return JSON.stringify({

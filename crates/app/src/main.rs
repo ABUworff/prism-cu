@@ -6,6 +6,7 @@
 
 mod app;
 mod assets;
+mod coord;
 mod selftest;
 mod state;
 mod win;
@@ -107,6 +108,12 @@ fn main() {
     } else {
         None
     };
+
+    // 多实例辉光协调：收到其它实例的辉光声明时转发给事件循环，本实例立即让出屏幕辉光。
+    let claim_proxy = proxy.clone();
+    coord::install(Arc::new(move |pid| {
+        let _ = claim_proxy.send_event(UserEvent::GlowClaimedBy(pid));
+    }));
 
     let flags = Flags {
         hidden: args.hidden,
