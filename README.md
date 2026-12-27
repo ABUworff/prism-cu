@@ -50,6 +50,16 @@
 - **多实例不抢灯**：同一客户端同时挂着多个 `prism-cu.exe` 时，同一时刻只亮「最近正在干活」的那个实例的海浪，断开任何一个都不会留下残留辉光。
 - **随时接管控制权**：`prism-cancel` / 急停（两下 Esc）**不取会话锁立即生效**，绝不卡在排队里。
 
+## 当前进展与下一步
+
+| 阶段 | 状态 | 能力概览 |
+| --- | --- | --- |
+| **原生软件后台零焦点** | 已稳定 | 18 个 `prism-*` 工具；后台绑定不激活窗口；标准按钮 `BM_CLICK`、自绘控件免激活保护罩点击、插入符处定向 `WM_PASTE` 打字；组合键瞬时借道配键盘守护；海浪辉光与虚拟光标实时反馈。 |
+| **非浏览器原生多目标并行** | 实验开关（默认关闭） | `PRISM_CU_SIDECAR`（接管本进程拉起的子进程）与 `PRISM_CU_PARALLEL`（接管已在运行的原生进程、支持多进程并发）。详见下文实验开关一节。 |
+| **浏览器专用扩展** | 下一步主线（方案暂定，尚未动工） | 浏览器场景定死走**「插件内控制 + 插件回传图」**：由浏览器扩展在标签页内部做 DOM 感知与点击/输入，并由扩展直接截图回传；多标签后台并行不依赖全局物理鼠标，也不在浏览器进程里做原生注入。 |
+
+浏览器进程（`msedge`、`chrome` 等）和系统关键进程**始终在原生 sidecar 的硬黑名单内**，两套机制互不混用。
+
 ---
 
 ## 实现思路（带图详解）
@@ -137,7 +147,14 @@
 cargo build --release -p prism-app
 ```
 
-产物位于 `target/release/prism-cu.exe`（约十几 MB），所有前端页面、样式与字体均已内嵌，**单文件拷走即可运行**。
+产物位于 `target/release/prism-cu.exe`，所有前端页面、样式与字体均已内嵌：**不开启实验性 sidecar 开关时，单文件拷走即可运行**。
+
+如果需要开启下面的原生 sidecar 实验开关，需一并编译 DLL 并放到主程序旁边：
+
+```bash
+cargo build --release -p prism-app -p prism-vinput
+# 将 target/release/prism_vinput.dll 复制到与 prism-cu.exe 相同的目录
+```
 
 ### 接入 MCP 客户端
 
@@ -221,33 +238,44 @@ cargo build --release -p prism-app
 ## 测试与自检
 
 ```bash
-# 全 workspace 离线内存后端单元/集成测试（不触碰真实桌面）
-cargo test --workspace
+# 全 workspace 测试（开启 native 特性时部分用例会创建真实桌面窗口，建议串行避免前台与遮挡互相干扰）
+cargo test --workspace -- --test-threads=1
 
-# Windows 原生后端编译与测试（真实桌面用例默认跳过，需显式设 PRISM_CU_DESKTOP_TESTS=1 才运行）
-cargo test -p prism-cu --features native
+# Windows 原生后端编译与测试
+cargo test -p prism-cu --features native -- --test-threads=1
 
 # MCP 进程级离线回放自测（自带模拟服务，不启动真机窗口）
 node tools/e2e-mcp-selftest.mjs
 
-# 整机 WebView / 覆盖层自检（自动退出）
+# 整机 WebView / 覆盖层自检（23 项，输出 JSON 报告后自动退出）
 ./target/release/prism-cu.exe --selftest
 ```
 
 ### 实验性原生 sidecar 输入开关（默认关闭）
 
-非浏览器自绘程序的后台输入可选用进程内 sidecar 通道，需同时满足：
+两个开关彼此独立，不设环境变量时行为与旧版完全一致。启用前需编译 `prism-vinput`，让 `prism_vinput.dll` 位于 `prism-cu.exe` 同目录（或用环境变量 `PRISM_CU_SIDECAR_DLL` 指定路径）。
 
-1. 设置环境变量 `PRISM_CU_SIDECAR=1`（未设置时行为与关闭完全一致）；
-2. 通过 `prism_cu::sidecar::launch` 拉起子进程，DLL 位于主程序同目录 `prism_vinput.dll` 或由 `PRISM_CU_SIDECAR_DLL` 指定。只允许注入本进程亲手拉起的非浏览器、非系统子进程，浏览器与外壳进程在硬黑名单内。
+| 开关 | 目标来源 | 后台 `attach` 行为 | 会话结束（释放 / 禁用 / Drop） |
+| --- | --- | --- | --- |
+| `PRISM_CU_SIDECAR=1` | 仅限 `prism_cu::sidecar::launch` 亲手拉起的子进程 | 查找已注入的托管会话；不会自动接管外部已运行进程 | `enabled=0` 透传；调用 `close_gracefully` 可关闭子进程 |
+| `PRISM_CU_PARALLEL=1` | **已经在运行的原生进程**（也可调 `sidecar::attach_existing(pid, hwnd)` 显式接管） | **自动尝试接管注入**，失败静默回落原后台路径 | **只关虚拟输入透传，绝不杀目标进程、不发 `WM_CLOSE`** |
 
-开启且已注入会话绑定到后台 `attach` 后，`background_point_click` / `background_type` / `background_key` 优先返回 `"sidecar"` 通道，失败或会话禁用时自动回落原后台路径；关闭开关或释放会话只把共享内存 `enabled` 置 0 透传，不强行卸载 DLL。屏外端到端测试：`cargo build -p prism-vinput` 后，设 `PRISM_CU_DESKTOP_TESTS=1` 与 `PRISM_CU_SIDECAR_TEST_EXE` 运行 `cargo test -p prism-cu --features native --test sidecar_switch`。
+主要特性与护栏：
 
-另有独立的并发实验开关 `PRISM_CU_PARALLEL=1`（默认关闭，不要求同时打开 `PRISM_CU_SIDECAR`）：开启后允许调用 `sidecar::attach_existing(pid, hwnd)` 显式接管**已经在运行的非黑名单原生进程**，且后台 `NativeDesktop::attach` 对已运行原生目标会自动尝试接管（DLL 缺失、黑名单、提权或注入失败均静默回落原后台路径，不影响绑定本身）。接管通过远程 `LoadLibraryW` 注入 DLL，共享内存名按进程 PID 约定；会话释放后再次接管同一进程时，若旧宿主已退出或仅为本进程旧会话遗留映射，会复用目标内已加载 DLL 的共享内存而不重复注入（复用前先对齐指令序号并清空虚拟焦点，绝不补执行旧指令；若映射属于另一个仍存活的宿主进程则拒绝抢占）。支持多个原生进程各自绑定独立的 `NativeDesktop(background=true)` 并发执行后台输入。
+- **通道覆盖**：`background_point_click`、`background_click`（按序号）、`background_type`、`background_key`、`background_scroll`、`background_drag` 优先走 sidecar 并返回 `"sidecar"`；未写入类失败自动回落原后台通道（文本已部分写入时不盲目重发）。
+- **虚拟化状态**：虚拟光标（`GetCursorPos` / `GetMessagePos`）、虚拟修饰键（`GetKeyState` / `GetAsyncKeyState` / `GetKeyboardState`）、虚拟内部键盘焦点（`GetFocus` 与虚拟 `WM_SETFOCUS`/`WM_KILLFOCUS`），并拦截目标窗口的 `SetForegroundWindow`/`SetFocus` 抢焦与 `SetCapture`/`SetCursorPos` 劫持——用户真实前台与物理鼠标全程不被拽走。
+- **长文本与自绘输入**：标准 `EDIT`/`RichEdit` 同线程读改写并做严格长度校验；非标准自绘输入框及 Win11 记事本 `RichEditD2DPT`（实测它对 `WM_SETTEXT` 会假成功并清空原文）改走 `VK_PACKET` 包裹的逐键序列，绕开输入法截流。
+- **安全边界**：硬黑名单拒绝浏览器、系统关键进程与命令行外壳；拒绝注入本进程、提权或完整性不可读目标。DLL 保持驻留不强卸，关闭开关立即透传。重复接管同一进程时若共享内存属本进程旧会话或已退出宿主则复用映射并对齐指令计数（不补执行旧指令），若属于另一存活宿主则拒绝抢占。
 
-sidecar 通道现覆盖 `background_point_click`、`background_click`（按序号）、`background_type`、`background_key`、`background_scroll` 与 `background_drag`，成功返回 `"sidecar"` 并在失败时回落（文本已部分写入时不盲目重发）。DLL 除 `GetCursorPos` / `GetKeyState` / `GetAsyncKeyState` / `GetKeyboardState` 与抢焦拦截外，还虚拟化 `GetMessagePos` 与 `GetFocus`：点击落点自动维护进程内虚拟键盘焦点（投递虚拟 `WM_SETFOCUS`/`WM_KILLFOCUS` 但绝不改变 OS 真实焦点与前台），`background_key` 自动路由到该虚拟焦点子窗口；非前台/非标准自绘输入框（非标准 `EDIT` 类名，以及 Win11 记事本的 `RichEditD2DPT`——后者对 `WM_SETTEXT` 会假成功清空原文）改走 `VK_PACKET` 包裹的 `WM_KEYDOWN`/`WM_CHAR`/`WM_KEYUP` 逐键序列，绕开输入法对孤立 `WM_CHAR` 流的截流并避开危险 `WM_SETTEXT`。在 agent 消息处理上下文内，目标程序调用 `SetCapture`/`ReleaseCapture` 与 `SetCursorPos` 被拦截虚拟化，不会捕获用户物理鼠标或挪动真实光标。
+屏外端到端测试命令（测试二进制目录较深时用 `PRISM_CU_SIDECAR_DLL` 指到 `prism_vinput.dll`）：
 
-黑名单除浏览器与系统进程外同样拦截命令行外壳；提权目标、本进程自身拒绝注入。接管会话释放或 `close_gracefully` 只把 `enabled` 置 0 透传，**不会终止目标进程或向其发送 `WM_CLOSE`**。对应端到端测试：`--test parallel_switch`、`--test deep_sidecar`、`--test parallel_soak`（均需 `PRISM_CU_DESKTOP_TESTS=1` 与 `PRISM_CU_SIDECAR_TEST_EXE`；测试二进制目录较深时请用 `PRISM_CU_SIDECAR_DLL` 指定编译出的 DLL 路径）。真实系统记事本双窗口并发验收另需 `PRISM_CU_REAL_NOTEPAD=1` 运行 `--test real_notepad_parallel`（只操作本次新出现的记事本窗口并在结束后清理）。
+```bash
+cargo build -p prism-vinput
+# 设置 PRISM_CU_DESKTOP_TESTS=1、PRISM_CU_SIDECAR_TEST_EXE=<测试样本可执行文件路径>、PRISM_CU_SIDECAR_DLL=<prism_vinput.dll 路径>
+cargo test -p prism-cu --features native --offline -- --test-threads=1 \
+  --test sidecar_switch --test parallel_switch --test deep_sidecar --test parallel_soak
+# 真实系统记事本双窗口并发验收：另设 PRISM_CU_REAL_NOTEPAD=1 运行 --test real_notepad_parallel
+```
 
 ## 目录结构
 
