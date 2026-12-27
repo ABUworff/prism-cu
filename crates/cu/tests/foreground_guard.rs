@@ -5,6 +5,7 @@
 use prism_cu::{ModeHint, StepOptions};
 use prism_shared::{Action, MouseButton, Target};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -17,10 +18,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 static BUTTON_CLICKS: AtomicUsize = AtomicUsize::new(0);
+/// 前台借道测试都会切换前台窗口与光标，串行执行避免互相干扰。
+static NATIVE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[link(name = "kernel32")]
 extern "system" {
     fn GetModuleHandleW(name: *const u16) -> isize;
+}
+
+#[link(name = "imm32")]
+extern "system" {
+    fn ImmAssociateContextEx(hwnd: HWND, himc: *mut core::ffi::c_void, flags: u32) -> i32;
 }
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -106,6 +114,8 @@ fn spawn_window(class_suffix: &str, x: i32, y: i32) -> TestWindow {
             None,
         )
         .unwrap();
+        // 测试断言纯 ASCII 字符，解绑系统中文输入法避免字母进入拼音候选缓冲不提交。
+        let _ = ImmAssociateContextEx(edit, std::ptr::null_mut(), 0);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         let _ = tx.send(TestWindow {
             hwnd: hwnd.0 as usize as u64,
@@ -133,15 +143,17 @@ fn center_dip(hwnd_id: u64, scale: f64) -> (i32, i32) {
 
 #[test]
 fn native_pointer_real_click_and_type_work_without_stealing_user_context() {
+    let _serial = NATIVE_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let target = spawn_window("Target", 120, 120);
     let user_win = spawn_window("User", 760, 260);
     let pid = std::process::id();
     let target_hwnd = HWND(target.hwnd as *mut core::ffi::c_void);
 
-    unsafe { ShowWindow(HWND(user_win.hwnd as *mut core::ffi::c_void), SW_SHOW) };
+    unsafe {
+        let _ = ShowWindow(HWND(user_win.hwnd as *mut core::ffi::c_void), SW_SHOW);
+    }
     assert!(prism_cu::uia::force_foreground_window(user_win.hwnd));
     std::thread::sleep(Duration::from_millis(80));
-
 
     let mut session = prism_cu::Session::new(Box::new(prism_cu::native::NativeDesktop::new().unwrap()));
     session
@@ -223,6 +235,123 @@ fn native_pointer_real_click_and_type_work_without_stealing_user_context() {
 
     unsafe {
         let _ = DestroyWindow(target_hwnd);
+        let _ = DestroyWindow(HWND(user_win.hwnd as *mut core::ffi::c_void));
+    }
+}
+
+fn edit_text(hwnd_id: u64) -> String {
+    let hwnd = HWND(hwnd_id as *mut core::ffi::c_void);
+    let mut buf = vec![0u16; 1024];
+    let len = unsafe { GetWindowTextW(hwnd, &mut buf) };
+    String::from_utf16_lossy(&buf[..len.max(0) as usize])
+}
+
+fn send_simulated_user_key(vk: u16) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, VIRTUAL_KEY, KEYBDINPUT, KEYEVENTF_KEYUP,
+    };
+    use windows::Win32::UI::Input::KeyboardAndMouse::{MapVirtualKeyW, MAPVK_VK_TO_VSC};
+    let scan = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC) } as u16;
+    let make = |up: bool| windows::Win32::UI::Input::KeyboardAndMouse::INPUT {
+        r#type: windows::Win32::UI::Input::KeyboardAndMouse::INPUT_KEYBOARD,
+        Anonymous: windows::Win32::UI::Input::KeyboardAndMouse::INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(vk),
+                wScan: scan,
+                dwFlags: if up { KEYEVENTF_KEYUP } else { Default::default() },
+                time: 0,
+                dwExtraInfo: 0, // 无 PRISM_EXTRA_INFO 标记，代表用户物理按键
+            },
+        },
+    };
+    let inputs = [make(false), make(true)];
+    unsafe {
+        let sent = SendInput(&inputs, std::mem::size_of::<windows::Win32::UI::Input::KeyboardAndMouse::INPUT>() as i32);
+        assert_eq!(sent, 2, "模拟用户键 SendInput 应完整注入 2 个事件");
+    }
+}
+
+#[test]
+fn native_keyboard_guard_stashes_user_keys_and_replays_to_user_window() {
+    use prism_shared::Point;
+
+    let _serial = NATIVE_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let target = spawn_window("KbTarget", 110, 110);
+    let user_win = spawn_window("KbUser", 780, 260);
+    let scale = prism_cu::uia::dpi_scale(target.hwnd);
+
+    // 激活用户窗口并用真鼠标点击其 EDIT，确保焦点在用户窗口的 EDIT 内。
+    assert!(prism_cu::uia::force_foreground_window(user_win.hwnd));
+    std::thread::sleep(Duration::from_millis(60));
+    let (ux, uy) = center_dip(user_win.edit, scale);
+    let scale_px = |v: i32| (f64::from(v) * scale).round() as i32;
+    let _ = prism_cu::input::click_at(
+        Point { x: scale_px(ux), y: scale_px(uy) },
+        MouseButton::Left,
+        1,
+    );
+    assert!(prism_cu::uia::focus_hwnd_by_id(user_win.edit));
+    std::thread::sleep(Duration::from_millis(60));
+
+    assert!(prism_cu::clipboard::write_text("agent-paste-ok").is_ok());
+    let prev_fg = Some(user_win.hwnd);
+
+    let guarded = prism_cu::input::with_keyboard_guard(prev_fg, 80, || {
+        // 把目标 EDIT 拉到前台并借道点击聚焦，模拟 agent 前台输入前的准备。
+        if let Some(bound_hwnd) = u64::try_from(target.hwnd).ok() {
+            prism_cu::uia::activate(bound_hwnd)?;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+        let (tx, ty) = center_dip(target.edit, scale);
+        prism_cu::input::click_at(
+            Point { x: scale_px(tx), y: scale_px(ty) },
+            MouseButton::Left,
+            1,
+        )?;
+        std::thread::sleep(Duration::from_millis(20));
+
+        // 模拟用户在 agent 打字期间敲了 x、z（没有 PRISM_EXTRA_INFO 标记，应被钩子暂存）。
+        send_simulated_user_key(u16::from(b'X'));
+        send_simulated_user_key(u16::from(b'Z'));
+        std::thread::sleep(Duration::from_millis(30));
+
+        // agent 发送自己的 Ctrl+V 粘贴（带 PRISM_EXTRA_INFO 标记，应直接放行给目标窗口）。
+        if unsafe { GetForegroundWindow() } != HWND(target.hwnd as *mut core::ffi::c_void) {
+            return Err(prism_cu::CuError::BackendUnavailable("测试期间前台被外部切走".into()));
+        }
+        prism_cu::input::press_ctrl_v()?;
+        std::thread::sleep(Duration::from_millis(120));
+        Ok(())
+    });
+    assert!(guarded.is_ok(), "键盘守护执行失败：{guarded:?}");
+    std::thread::sleep(Duration::from_millis(100));
+
+    let target_text = edit_text(target.edit);
+    let user_text = edit_text(user_win.edit);
+    let fg_after = unsafe { GetForegroundWindow() };
+
+    assert!(
+        target_text.contains("agent-paste-ok"),
+        "目标 EDIT 应收到 agent 粘贴内容，实际：{target_text:?}"
+    );
+    assert!(
+        !target_text.contains('x') && !target_text.contains('z'),
+        "用户物理键不得串进 agent 目标窗口，目标实际内容：{target_text:?}"
+    );
+    let pos_x = user_text.find('x');
+    let pos_z = user_text.find('z');
+    assert!(
+        pos_x.is_some() && pos_z.is_some() && pos_x < pos_z,
+        "暂存的用户按键应在归还前台后按序重放进用户窗口，用户 EDIT 实际内容：{user_text:?}"
+    );
+    assert_eq!(
+        fg_after,
+        HWND(user_win.hwnd as *mut core::ffi::c_void),
+        "键盘守护结束后前台应归还用户原窗口"
+    );
+
+    unsafe {
+        let _ = DestroyWindow(HWND(target.hwnd as *mut core::ffi::c_void));
         let _ = DestroyWindow(HWND(user_win.hwnd as *mut core::ffi::c_void));
     }
 }

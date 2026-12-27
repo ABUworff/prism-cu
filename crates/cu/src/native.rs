@@ -218,19 +218,40 @@ mod windows_impl {
             &mut self,
             f: impl FnOnce() -> CuResult<T>,
         ) -> CuResult<T> {
+            // 真鼠标借道同样包进键盘守护：切前台到归还前台期间，用户物理键一律暂存，
+            // 待光标与前台归还给用户窗口后再按序重放，避免借道几十毫秒里用户按键串入目标。
             let prev_fg = uia::foreground().map(|w| w.id);
-            let target_id = self.bound_target().map(|b| b.hwnd);
+            let mut inner: Option<CuResult<T>> = None;
+            input::with_keyboard_guard(prev_fg, 20, || {
+                inner = Some((|| {
+                    self.ensure_target_foreground()?;
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    f()
+                })());
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                Ok(())
+            })?;
+            self.last_seen_cursor = input::cursor_pos();
+            inner.unwrap_or_else(|| Err(CuError::BackendUnavailable("前台借道未执行".into())))
+        }
+
+        /// 发全局按键前确认目标仍持有前台；抢不到宁可失败也不向用户窗口发键。
+        fn ensure_foreground_for_key(&mut self) -> CuResult<()> {
+            let target_hwnd = self.bound_target().map(|b| b.hwnd);
             self.ensure_target_foreground()?;
-            std::thread::sleep(std::time::Duration::from_millis(25));
-            let result = f();
             std::thread::sleep(std::time::Duration::from_millis(20));
-            if let Some(prev) = prev_fg {
-                if Some(prev) != target_id && uia::foreground().map(|w| w.id) != Some(prev) {
-                    let _ = uia::restore_foreground_window(prev);
+            if let Some(tid) = target_hwnd {
+                if uia::foreground().map(|w| w.id) != Some(tid) {
+                    let _ = uia::force_foreground_window(tid);
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                if uia::foreground().map(|w| w.id) != Some(tid) {
+                    return Err(CuError::BackendUnavailable(
+                        "借道目标前台未就绪，已取消按键注入以防串入其它窗口".into(),
+                    ));
                 }
             }
-            self.last_seen_cursor = input::cursor_pos();
-            result
+            Ok(())
         }
 
         /// DIP → 物理像素。
@@ -601,25 +622,15 @@ mod windows_impl {
                 return Ok(());
             }
 
-            // 第二层（自绘/富文本输入框）：瞬时借用前台发 Ctrl+V，用完归还用户原前台。
+            // 第二层（自绘/富文本输入框）：在键盘守护下借用前台发 Ctrl+V（暂存用户物理键防串台），
+            // 用完归还用户原前台后再把暂存的按键重放给用户窗口。
             let prev_fg = uia::foreground().map(|w| w.id);
-            let result = (|| -> CuResult<()> {
-                self.ensure_target_foreground()?;
-                std::thread::sleep(std::time::Duration::from_millis(30));
-                input::press_ctrl_v()?;
-                // 留足目标窗口读取剪贴板的时间（150ms 前台占用已足够 Win32/Chromium 消费 WM_PASTE），
-                // 随后先归还用户前台，再延迟恢复剪贴板避免过早覆盖目标尚未读取的内容。
-                std::thread::sleep(std::time::Duration::from_millis(150));
-                Ok(())
-            })();
-            if let Some(prev) = prev_fg {
-                if uia::foreground().map(|w| w.id) != Some(prev) {
-                    let _ = uia::restore_foreground_window(prev);
-                }
-            }
-            std::thread::sleep(std::time::Duration::from_millis(200));
+            let typed = input::with_keyboard_guard(prev_fg, 90, || {
+                self.ensure_foreground_for_key()?;
+                input::press_ctrl_v()
+            });
             let restored = crate::clipboard::restore(previous.as_deref());
-            result?;
+            typed?;
             restored?;
             Ok(())
         }
@@ -630,9 +641,13 @@ mod windows_impl {
                 self.background_key_verified(keys)?;
                 return Ok(());
             }
-            // SendInput 打的是真实输入队列；前台防抢模式下先自动拉起目标窗口再发组合键。
-            self.ensure_foreground()?;
-            crate::input::press_chord(keys)
+            // SendInput 打的是真实输入队列；在键盘守护下借道前台发组合键，归还前台后重放用户物理键。
+            let prev_fg = uia::foreground().map(|w| w.id);
+            crate::input::with_keyboard_guard(prev_fg, 45, || {
+                self.ensure_foreground_for_key()?;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                crate::input::press_chord(keys)
+            })
         }
 
         fn restore_target(&mut self) -> CuResult<()> {

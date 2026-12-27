@@ -867,6 +867,32 @@ pub fn click_messages_at_root(
     click_messages_on_hwnd(id, screen_x_px, screen_y_px, button, count)
 }
 
+/// 将键盘焦点恢复到指定子控件句柄（用于键盘守护归还前台后还原用户原始插入符位置）。
+pub fn focus_hwnd_by_id(hwnd_id: u64) -> bool {
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    #[link(name = "user32")]
+    extern "system" {
+        fn AttachThreadInput(idAttach: u32, idAttachTo: u32, fAttach: i32) -> i32;
+        fn SetFocus(hwnd: HWND) -> HWND;
+        fn GetFocus() -> HWND;
+    }
+    unsafe {
+        let Some(hwnd) = hwnd_from_id(hwnd_id) else {
+            return false;
+        };
+        let my_tid = GetCurrentThreadId();
+        let mut dummy = 0u32;
+        let tid = GetWindowThreadProcessId(hwnd, Some(&mut dummy));
+        let attached = tid != 0 && tid != my_tid && AttachThreadInput(my_tid, tid, 1) != 0;
+        let _ = SetFocus(hwnd);
+        let now_focus = GetFocus();
+        if attached {
+            let _ = AttachThreadInput(my_tid, tid, 0);
+        }
+        now_focus == hwnd
+    }
+}
+
 /// 用 AttachThreadInput 共享目标前台线程输入队列权限后恢复前台窗口。
 ///
 /// 相比裸 `SetForegroundWindow` 不受 Windows 前台锁拦截；相比 Alt 脉冲不发任何按键输入。

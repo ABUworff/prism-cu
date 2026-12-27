@@ -372,6 +372,267 @@ pub fn press_chord(chord: &str) -> CuResult<()> {
     Ok(())
 }
 
+/* ------------------------------------------------------- 前台键盘守护（防串台） */
+
+use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    VIRTUAL_KEY, VK_ESCAPE, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CallNextHookEx, DispatchMessageW, PeekMessageW, SetWindowsHookExW, TranslateMessage,
+    UnhookWindowsHookEx, KBDLLHOOKSTRUCT, MSG, PM_REMOVE, WH_KEYBOARD_LL, WM_KEYUP, WM_SYSKEYUP,
+};
+
+/// 键盘钩子守护最长拦截窗口：超时强制失效并卸载钩子，保证任何情况下用户键盘都不会被卡住。
+const GUARD_MAX_LIFETIME_MS: u64 = 1500;
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetModuleHandleW(name: *const u16) -> isize;
+}
+
+#[derive(Debug, Clone, Copy)]
+struct StashedKey {
+    vk: u16,
+    extended: bool,
+    is_up: bool,
+}
+
+struct GuardShared {
+    active: AtomicBool,
+    stop: AtomicBool,
+    installed: AtomicBool,
+    buffer: Mutex<Vec<StashedKey>>,
+}
+
+thread_local! {
+    static LOCAL_GUARD_PTR: Cell<usize> = const { Cell::new(0) };
+}
+
+unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe {
+        if code < 0 {
+            return CallNextHookEx(None, code, wparam, lparam);
+        }
+        let kbd = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+        // Esc 始终放行（急停最高优先级）；自身带 PRISM_EXTRA_INFO 标记的注入事件直接放行。
+        if kbd.vkCode == VK_ESCAPE.0 as u32 || kbd.dwExtraInfo == PRISM_EXTRA_INFO {
+            return CallNextHookEx(None, code, wparam, lparam);
+        }
+        let active = LOCAL_GUARD_PTR.with(|slot| {
+            let ptr = slot.get() as *const GuardShared;
+            if ptr.is_null() {
+                false
+            } else {
+                (*ptr).active.load(Ordering::SeqCst)
+            }
+        });
+        if !active {
+            return CallNextHookEx(None, code, wparam, lparam);
+        }
+        let msg = wparam.0 as u32;
+        let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+        let extended = (kbd.flags.0 & 0x01) != 0;
+        let key = StashedKey {
+            vk: kbd.vkCode as u16,
+            extended,
+            is_up,
+        };
+        LOCAL_GUARD_PTR.with(|slot| {
+            let ptr = slot.get() as *const GuardShared;
+            if !ptr.is_null() {
+                if let Ok(mut buf) = (*ptr).buffer.try_lock() {
+                    buf.push(key);
+                }
+            }
+        });
+        LRESULT(1)
+    }
+}
+
+/// 前台键盘守护器：在独立泵消息线程安装 `WH_KEYBOARD_LL`，暂存用户物理键。
+struct KeyboardGuard {
+    shared: Arc<GuardShared>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl KeyboardGuard {
+    /// 启动守护并等待钩子安装完成（最多 60ms）；若钩子安装失败则返回空守护（不拦截，功能降级放行）。
+    fn start() -> Self {
+        let shared = Arc::new(GuardShared {
+            active: AtomicBool::new(true),
+            stop: AtomicBool::new(false),
+            installed: AtomicBool::new(false),
+            buffer: Mutex::new(Vec::new()),
+        });
+        let thread_shared = Arc::clone(&shared);
+        let handle = std::thread::spawn(move || unsafe {
+            LOCAL_GUARD_PTR.with(|slot| slot.set(Arc::as_ptr(&thread_shared) as usize));
+            let hinst = GetModuleHandleW(std::ptr::null()) as *mut core::ffi::c_void;
+            let hook = SetWindowsHookExW(
+                WH_KEYBOARD_LL,
+                Some(ll_keyboard_proc),
+                Some(HINSTANCE(hinst)),
+                0,
+            )
+            .ok();
+            thread_shared.installed.store(true, Ordering::SeqCst);
+            let Some(hook) = hook else {
+                LOCAL_GUARD_PTR.with(|slot| slot.set(0));
+                return;
+            };
+            let started = std::time::Instant::now();
+            let mut msg = MSG::default();
+            while !thread_shared.stop.load(Ordering::SeqCst)
+                && started.elapsed() < Duration::from_millis(GUARD_MAX_LIFETIME_MS)
+            {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            thread_shared.active.store(false, Ordering::SeqCst);
+            let _ = UnhookWindowsHookEx(hook);
+            LOCAL_GUARD_PTR.with(|slot| slot.set(0));
+        });
+        let wait_start = std::time::Instant::now();
+        while !shared.installed.load(Ordering::SeqCst)
+            && wait_start.elapsed() < Duration::from_millis(60)
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Self {
+            shared,
+            handle: Some(handle),
+        }
+    }
+
+    /// 停止拦截并卸载钩子，返回拦截期间暂存的用户物理键序列。
+    fn stop_and_take_keys(&mut self) -> Vec<StashedKey> {
+        self.shared.active.store(false, Ordering::SeqCst);
+        self.shared.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+        let mut buf = match self.shared.buffer.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        std::mem::take(&mut *buf)
+    }
+}
+
+impl Drop for KeyboardGuard {
+    fn drop(&mut self) {
+        if self.handle.is_some() {
+            let _ = self.stop_and_take_keys();
+        }
+    }
+}
+
+/// 将暂存的用户物理键按原始按下/抬起顺序重放回当前前台窗口。
+fn replay_stashed(keys: &[StashedKey]) {
+    if keys.is_empty() {
+        return;
+    }
+    let inputs: Vec<INPUT> = keys
+        .iter()
+        .map(|k| {
+            let mut flags = Default::default();
+            if k.is_up {
+                flags |= KEYEVENTF_KEYUP;
+            }
+            if k.extended {
+                flags |= KEYEVENTF_EXTENDEDKEY;
+            }
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: windows::Win32::UI::Input::KeyboardAndMouse::KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(k.vk),
+                        wScan: unsafe {
+                            windows::Win32::UI::Input::KeyboardAndMouse::MapVirtualKeyW(
+                                u32::from(k.vk),
+                                windows::Win32::UI::Input::KeyboardAndMouse::MAPVK_VK_TO_VSC,
+                            )
+                        } as u16,
+                        dwFlags: flags,
+                        time: 0,
+                        dwExtraInfo: PRISM_EXTRA_INFO,
+                    },
+                },
+            }
+        })
+        .collect();
+    unsafe {
+        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+/// 查询当前前台线程的键盘焦点子控件句柄（`GetGUIThreadInfo(0, ...)`）。
+fn foreground_focus_hwnd_id() -> Option<u64> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetGUIThreadInfo, GUITHREADINFO};
+    unsafe {
+        let mut info = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if GetGUIThreadInfo(0, &mut info).is_ok() {
+            let f = info.hwndFocus;
+            if !f.is_invalid() {
+                return Some(f.0 as usize as u64);
+            }
+        }
+        None
+    }
+}
+
+/// 在键盘守护下执行前台键盘输入：期间用户物理键被暂存不发给目标；
+/// 结束后先归还 `prev_fg` 与用户原焦点子控件，再按序重放暂存按键。
+pub fn with_keyboard_guard<F>(
+    prev_fg: Option<u64>,
+    settle_ms: u64,
+    body: F,
+) -> CuResult<()>
+where
+    F: FnOnce() -> CuResult<()>,
+{
+    let user_focus_hwnd = foreground_focus_hwnd_id();
+    let mut guard = KeyboardGuard::start();
+    let result = body();
+    std::thread::sleep(Duration::from_millis(settle_ms));
+    let stashed = guard.stop_and_take_keys();
+    if let Some(prev) = prev_fg.filter(|id| *id != 0) {
+        if unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }
+            != windows::Win32::Foundation::HWND(prev as *mut core::ffi::c_void)
+        {
+            let _ = crate::uia::restore_foreground_window(prev);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if let Some(fh) = user_focus_hwnd {
+            let _ = crate::uia::focus_hwnd_by_id(fh);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        // 重放前二次确认前台仍是用户窗口（防止守护归还期间被其它窗口抢占而把用户按键发错地方）。
+        if unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }
+            != windows::Win32::Foundation::HWND(prev as *mut core::ffi::c_void)
+        {
+            let _ = crate::uia::restore_foreground_window(prev);
+            std::thread::sleep(Duration::from_millis(15));
+            if let Some(fh) = user_focus_hwnd {
+                let _ = crate::uia::focus_hwnd_by_id(fh);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+    replay_stashed(&stashed);
+    result
+}
+
 #[cfg(test)]
 mod chord_tests {
     use super::*;
