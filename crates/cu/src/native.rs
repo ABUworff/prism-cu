@@ -200,11 +200,7 @@ mod windows_impl {
             self.last_click_px = None;
             // 绑定即刷新“用户输入”基线，避免刚 attach 就被旧光标位置误判为用户接管。
             self.last_seen_cursor = input::cursor_pos();
-            if !background {
-                // 显式前台绑定：目标若最小化/隐藏先拉起，再带到前台，后续指针动作/粘贴输入才落在目标上。
-                let _ = uia::restore_if_minimized_or_hidden(bound.hwnd);
-                let _ = uia::activate(bound.hwnd);
-            }
+            // 无论 background 取值如何，绑定本身绝不拉起或激活目标窗口，保持用户当前前台与焦点不变。
             Ok(())
         }
 
@@ -716,10 +712,6 @@ mod windows_impl {
 
         fn type_text(&mut self, text: &str) -> CuResult<()> {
             self.ensure_target()?;
-            if self.background {
-                self.background_type_verified(None, text)?;
-                return Ok(());
-            }
             let bound = self.bound_target().ok_or(CuError::NoForegroundWindow)?;
             let point_px = self
                 .last_click_px
@@ -751,6 +743,12 @@ mod windows_impl {
             };
             if pasted {
                 let _ = crate::clipboard::restore(previous.as_deref());
+                return Ok(());
+            }
+
+            // 纯后台绑定下若点位未命中可定向粘贴的原生编辑框，回退后台写值，绝不借道前台。
+            if self.background {
+                self.background_type_verified(None, text)?;
                 return Ok(());
             }
 

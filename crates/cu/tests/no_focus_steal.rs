@@ -360,7 +360,17 @@ fn clicks_and_typing_never_steal_foreground_or_input_focus() {
     ));
     session.attach(pid, Some(target.root), false).expect("attach target");
 
-    // attach 非后台绑定会拉起目标；模拟用户切回自己的窗口继续输入
+    // 绑定本身（含非后台绑定）不得拉起或激活目标窗口，不得改动用户前台与输入焦点。
+    assert_eq!(
+        unsafe { GetForegroundWindow() },
+        to_hwnd(user.root),
+        "attach 后前台窗口必须仍是用户窗口"
+    );
+    assert_eq!(
+        current_focus_hwnd(),
+        user.edit,
+        "attach 后键盘焦点必须仍在用户输入框"
+    );
     assert!(prism_cu::uia::force_foreground_window(user.root));
     std::thread::sleep(Duration::from_millis(80));
     assert!(prism_cu::uia::focus_hwnd_by_id(user.edit));
@@ -445,6 +455,32 @@ fn clicks_and_typing_never_steal_foreground_or_input_focus() {
     assert!(
         t_after_type.contains("AGENT-OK"),
         "目标输入框应收到打字内容，实际为 {t_after_type:?}"
+    );
+
+    // 不带 ref 的 auto 打字应保持「在点击插入符处粘贴」语义：不整框覆盖已有文本、不抢前台。
+    assert!(prism_cu::uia::set_edit_text_messages(
+        target.root,
+        None,
+        pid,
+        "ABCDEFGHIJKLMNOP"
+    ));
+    assert!(click(&mut session, target.edit, ModeHint::Auto).is_ok());
+    let t_auto_type = rt.block_on(session.run_action(
+        Action::Type {
+            text: "-MID-".to_string(),
+        },
+        StepOptions {
+            mode: ModeHint::Auto,
+            ..Default::default()
+        },
+    ));
+    assert!(t_auto_type.is_ok(), "auto 不带 ref 打字失败：{:?}", t_auto_type.err());
+    std::thread::sleep(Duration::from_millis(50));
+    let after_auto = edit_text(target.edit);
+    assert!(
+        after_auto.contains("-MID-")
+            && after_auto.replace("-MID-", "") == "ABCDEFGHIJKLMNOP",
+        "auto 不带 ref 打字应在插入符处插入而非覆盖原文，实际为 {after_auto:?}"
     );
 
     // auto 模式在目标非前台时走后台点位点击，同样不得抢焦点

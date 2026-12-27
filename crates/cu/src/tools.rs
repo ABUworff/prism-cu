@@ -831,7 +831,7 @@ fn register_type(server: &mut McpServer, cu: &Arc<CuMcp>) {
     let cu = Arc::clone(cu);
     server.register(Tool::new(
         "prism-type",
-        "向输入框输入整段文本 text。可选 ref 指定目标输入框（后台/auto 非前台时不调 SetFocus 抢焦点，直接按 ref 用 ValuePattern 写值）；不给 ref 则输入到当前焦点。不动真实鼠标。",
+        "向输入框输入整段文本 text。可选 ref 指定目标输入框（后台/auto 非前台时不调 SetFocus 抢焦点，直接按 ref 写值）；不给 ref 则优先在最近点击的原生输入框插入符处定向 WM_PASTE（零焦点，不覆盖原内容），非原生输入框再按守护规则输入。不动真实鼠标。",
         json!({
             "type": "object",
             "properties": target_schema_props(json!({ "text": { "type": "string" } }))
@@ -960,10 +960,18 @@ fn verify_action(action: &str, args: &Value, outcome: &StepOutcome) -> Value {
         let text = get_str(args, "text", "");
         if text.is_empty() {
             failures.push("输入文本为空，未产生可验证内容".into());
-        } else if !focused_value
-            .map(|value| value.contains(text))
-            .unwrap_or(false)
+        } else if focused_value.is_some()
+            && !focused_value.map(|value| value.contains(text)).unwrap_or(false)
+            && !outcome.elements.iter().any(|element| {
+                element
+                    .value
+                    .as_deref()
+                    .map(|value| value.contains(text))
+                    .unwrap_or(false)
+            })
         {
+            // 后端写入路径内部已做写后读回校验；此处仅在快照确实带有焦点元素值时做辅助核对，
+            // 避免零焦点打字（focusedValue 为 None）或缓存快照未刷新导致误报失败。
             failures.push("焦点字段的值不包含本次输入文本".into());
         }
     }

@@ -1098,6 +1098,15 @@ impl Session {
             Action::Type { text } => {
                 let mut background = *mode == "background";
                 self.resolve_pointer_route(opts, &mut background)?;
+                // 未指定 ref 的 auto 输入保持「在点击/插入符位置输入」语义：
+                // 优先定向 WM_PASTE 到最近点击的原生编辑框（零焦点、不整框覆盖），
+                // 非原生输入框再由后端在键盘守护下瞬时借道。带 ref 仍走后台按值写入。
+                if background
+                    && self.input_target_index.is_none()
+                    && matches!(opts.mode, ModeHint::Auto)
+                {
+                    background = false;
+                }
                 if background {
                     let index = self.input_target_index.take().or_else(|| {
                         self.elements
