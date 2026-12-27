@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use minhook::MinHook;
 use windows::core::{s, w, BOOL, PCWSTR};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Memory::{MapViewOfFile, OpenFileMappingW, FILE_MAP_ALL_ACCESS, FILE_MAP_READ, FILE_MAP_WRITE};
@@ -99,6 +99,12 @@ type SetFocusFn = unsafe extern "system" fn(HWND) -> HWND;
 type SetBoolHwndFn = unsafe extern "system" fn(HWND) -> BOOL;
 type GetMessageFn = unsafe extern "system" fn(*mut MSG, HWND, u32, u32) -> BOOL;
 type PeekMessageFn = unsafe extern "system" fn(*mut MSG, HWND, u32, u32, u32) -> BOOL;
+type GetMessagePosFn = unsafe extern "system" fn() -> u32;
+type GetFocusFn = unsafe extern "system" fn() -> HWND;
+type SetCursorPosFn = unsafe extern "system" fn(i32, i32) -> BOOL;
+type SetCaptureFn = unsafe extern "system" fn(HWND) -> HWND;
+type GetCaptureFn = unsafe extern "system" fn() -> HWND;
+type ReleaseCaptureFn = unsafe extern "system" fn() -> BOOL;
 
 static ORIG_GETCURSORPOS: OnceLock<GetCursorPosFn> = OnceLock::new();
 static ORIG_GETKEYSTATE: OnceLock<GetKeyStateFn> = OnceLock::new();
@@ -109,6 +115,57 @@ static ORIG_SETACTIVE: OnceLock<SetFocusFn> = OnceLock::new();
 static ORIG_SETFOREGROUND: OnceLock<SetBoolHwndFn> = OnceLock::new();
 static ORIG_GETMESSAGE: OnceLock<GetMessageFn> = OnceLock::new();
 static ORIG_PEEKMESSAGE: OnceLock<PeekMessageFn> = OnceLock::new();
+static ORIG_GETMESSAGEPOS: OnceLock<GetMessagePosFn> = OnceLock::new();
+static ORIG_GETFOCUS: OnceLock<GetFocusFn> = OnceLock::new();
+static ORIG_SETCURSORPOS: OnceLock<SetCursorPosFn> = OnceLock::new();
+static ORIG_SETCAPTURE: OnceLock<SetCaptureFn> = OnceLock::new();
+static ORIG_GETCAPTURE: OnceLock<GetCaptureFn> = OnceLock::new();
+static ORIG_RELEASECAPTURE: OnceLock<ReleaseCaptureFn> = OnceLock::new();
+
+thread_local! {
+    static AGENT_CAPTURE: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CloseHandle(h: *mut c_void) -> BOOL;
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    #[link_name = "IsWindow"]
+    fn raw_is_window(hwnd: HWND) -> BOOL;
+    #[link_name = "IsChild"]
+    fn raw_is_child(parent: HWND, child: HWND) -> BOOL;
+    fn VkKeyScanExW(ch: u16, hkl: *mut c_void) -> i16;
+    fn GetKeyboardLayout(idThread: u32) -> *mut c_void;
+}
+
+fn enabled_on() -> bool {
+    SHM.get()
+        .map(|&p| unsafe { (*(p as *const SharedState)).enabled.load(Ordering::Acquire) == 1 })
+        .unwrap_or(false)
+}
+
+unsafe fn set_virtual_focus_inner(target: HWND) {
+    if !enabled_on() {
+        return;
+    }
+    let s = shm();
+    let old = HWND(s.focus_hwnd.load(Ordering::Relaxed) as *mut c_void);
+    if old.0 == target.0 {
+        return;
+    }
+    s.focus_hwnd.store(target.0 as usize, Ordering::Relaxed);
+    unsafe {
+        if !old.0.is_null() && raw_is_window(old).as_bool() {
+            let _ = send_timeout(old, WM_KILLFOCUS, target.0 as usize, 0);
+        }
+        if !target.0.is_null() && raw_is_window(target).as_bool() {
+            let _ = send_timeout(target, WM_SETFOCUS, old.0 as usize, 0);
+        }
+    }
+}
 
 /// Only execute agent commands on the UI thread that owns root_hwnd.
 fn is_target_ui_thread() -> bool {
@@ -170,6 +227,61 @@ unsafe extern "system" fn hk_get_cursor_pos(lp: *mut POINT) -> BOOL {
         return BOOL(1);
     }
     ORIG_GETCURSORPOS.get().unwrap()(lp)
+}
+
+unsafe extern "system" fn hk_get_message_pos() -> u32 {
+    if in_agent_scope() {
+        let s = shm();
+        let x = s.x.load(Ordering::Relaxed) as u32;
+        let y = s.y.load(Ordering::Relaxed) as u32;
+        return ((y & 0xFFFF) << 16) | (x & 0xFFFF);
+    }
+    ORIG_GETMESSAGEPOS.get().unwrap()()
+}
+
+unsafe extern "system" fn hk_get_focus() -> HWND {
+    if enabled_on() && is_target_ui_thread() {
+        let fh = shm().focus_hwnd.load(Ordering::Relaxed);
+        if fh != 0 {
+            return HWND(fh as *mut c_void);
+        }
+    }
+    ORIG_GETFOCUS.get().unwrap()()
+}
+
+unsafe extern "system" fn hk_set_cursor_pos(x: i32, y: i32) -> BOOL {
+    if in_agent_scope() {
+        // Never move the physical pointer; retarget the virtual cursor instead.
+        let s = shm();
+        s.x.store(x, Ordering::Relaxed);
+        s.y.store(y, Ordering::Relaxed);
+        return BOOL(1);
+    }
+    ORIG_SETCURSORPOS.get().unwrap()(x, y)
+}
+
+unsafe extern "system" fn hk_set_capture(hwnd: HWND) -> HWND {
+    if in_agent_scope() {
+        // Never let the target capture the user's physical mouse from background automation.
+        let prev = AGENT_CAPTURE.with(|c| c.replace(hwnd));
+        return prev;
+    }
+    ORIG_SETCAPTURE.get().unwrap()(hwnd)
+}
+
+unsafe extern "system" fn hk_get_capture() -> HWND {
+    if in_agent_scope() {
+        return AGENT_CAPTURE.with(|c| c.get());
+    }
+    ORIG_GETCAPTURE.get().unwrap()()
+}
+
+unsafe extern "system" fn hk_release_capture() -> BOOL {
+    if in_agent_scope() {
+        AGENT_CAPTURE.with(|c| c.set(HWND(std::ptr::null_mut())));
+        return BOOL(1);
+    }
+    ORIG_RELEASECAPTURE.get().unwrap()()
 }
 
 #[inline]
@@ -271,29 +383,35 @@ unsafe extern "system" {
 }
 
 unsafe fn send_timeout(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> LRESULT {
+    send_checked(hwnd, msg, wp, lp).unwrap_or(LRESULT(0))
+}
+
+/// Returns None when SendMessageTimeoutW failed/timed out (so 0-valued message results are not conflated with failure).
+unsafe fn send_checked(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> Option<LRESULT> {
     let mut out: usize = 0;
     let r = unsafe {
         raw_send_message_timeout(hwnd, msg, WPARAM(wp), LPARAM(lp), SMTO_ABORTIFHUNG.0 as u32, 800, &mut out as *mut usize)
     };
     // When lResult out-ptr is non-null, SendMessageTimeoutW returns success flag in r and message result in out.
-    if r.0 != 0 { LRESULT(out as isize) } else { LRESULT(0) }
+    if r.0 != 0 { Some(LRESULT(out as isize)) } else { None }
 }
 
 unsafe fn find_child_at(root: HWND, sx: i32, sy: i32) -> HWND {
-    unsafe extern "system" fn cb(child: HWND, l: LPARAM) -> BOOL {
-        let ctx = &mut *(l.0 as *mut (i32, i32, HWND));
-        let mut r = RECT::default();
-        if GetWindowRect(child, &mut r).is_ok()
-            && ctx.0 >= r.left && ctx.0 < r.right && ctx.1 >= r.top && ctx.1 < r.bottom
-            && IsWindowVisible(child).as_bool()
-        {
-            ctx.2 = child;
+    // Walk down by Z-order-aware hit-testing instead of EnumChildWindows reverse-Z overwrite.
+    let mut current = root;
+    for _ in 0..16 {
+        let mut pt = POINT { x: sx, y: sy };
+        if !unsafe { ScreenToClient(current, &mut pt) }.as_bool() {
+            break;
         }
-        BOOL(1)
+        let flags = CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT;
+        let child = unsafe { ChildWindowFromPointEx(current, pt, flags) };
+        if child.0.is_null() || child.0 == current.0 {
+            break;
+        }
+        current = child;
     }
-    let mut ctx = (sx, sy, HWND::default());
-    let _ = EnumChildWindows(Some(root), Some(cb), LPARAM(&mut ctx as *mut _ as isize));
-    ctx.2
+    current
 }
 
 fn resolve_target(root: HWND, explicit_hwnd: usize) -> HWND {
@@ -308,6 +426,13 @@ fn resolve_key_target(root: HWND, explicit_hwnd: usize) -> HWND {
     if explicit_hwnd != 0 {
         return HWND(explicit_hwnd as *mut c_void);
     }
+    let vf = shm().focus_hwnd.load(Ordering::Relaxed);
+    if vf != 0 {
+        let h = HWND(vf as *mut c_void);
+        if unsafe { raw_is_window(h) }.as_bool() {
+            return h;
+        }
+    }
     unsafe {
         let mut gti = GUITHREADINFO {
             cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
@@ -315,7 +440,7 @@ fn resolve_key_target(root: HWND, explicit_hwnd: usize) -> HWND {
         };
         let tid = GetWindowThreadProcessId(root, None);
         let _ = GetGUIThreadInfo(tid, &mut gti);
-        if !gti.hwndFocus.0.is_null() {
+        if !gti.hwndFocus.0.is_null() && (gti.hwndFocus.0 == root.0 || raw_is_child(root, gti.hwndFocus).as_bool()) {
             gti.hwndFocus
         } else {
             root
@@ -344,12 +469,17 @@ unsafe fn do_click(root: HWND, s: &SharedState) -> i32 {
         _ => (WM_LBUTTONDOWN, WM_LBUTTONUP, 0x0001usize, WM_LBUTTONDBLCLK),
     };
 
+    if s.button.load(Ordering::Relaxed) == 0 {
+        // Clicking focuses the hit control in virtual focus space only.
+        unsafe { set_virtual_focus_inner(target) };
+    }
+
     unsafe {
         let _ = send_timeout(target, WM_MOUSEMOVE, 0, lp);
         std::thread::sleep(Duration::from_millis(6));
         let ht = send_timeout(target, WM_NCHITTEST, 0, lparam_xy(sx, sy).0).0 as u32 & 0xFFFF;
         let ht = if ht == 0 { 1 } else { ht }; // HTCLIENT fallback
-        let ma_lp = ((ht as u32) | ((WM_LBUTTONDOWN as u32) << 16)) as isize;
+        let ma_lp = ((ht as u32) | ((down as u32) << 16)) as isize;
         let _ = send_timeout(target, WM_MOUSEACTIVATE, root.0 as usize, ma_lp);
     }
 
@@ -376,8 +506,102 @@ unsafe fn do_click(root: HWND, s: &SharedState) -> i32 {
 
 unsafe fn do_focus(root: HWND, s: &SharedState) -> i32 {
     let t = resolve_target(root, s.target_hwnd.load(Ordering::Relaxed));
-    // Call original SetFocus trampoline directly: sets thread focus without OS foreground change.
-    let _ = unsafe { ORIG_SETFOCUS.get().unwrap()(t) };
+    // Pure virtual focus: never touches OS thread focus or foreground.
+    unsafe { set_virtual_focus_inner(t) };
+    1
+}
+
+unsafe fn do_scroll(root: HWND, s: &SharedState) -> i32 {
+    let sx = s.x.load(Ordering::Relaxed);
+    let sy = s.y.load(Ordering::Relaxed);
+    let target = resolve_target(root, s.target_hwnd.load(Ordering::Relaxed));
+    let target = if target.0 == root.0 && s.target_hwnd.load(Ordering::Relaxed) == 0 {
+        let f = unsafe { find_child_at(root, sx, sy) };
+        if f.0.is_null() { root } else { f }
+    } else {
+        target
+    };
+    let dx = s.scroll_dx.load(Ordering::Relaxed);
+    let dy = s.scroll_dy.load(Ordering::Relaxed);
+    if dx == 0 && dy == 0 {
+        return -110;
+    }
+    unsafe {
+        let mut pt = POINT { x: sx, y: sy };
+        let _ = ScreenToClient(target, &mut pt);
+        let _ = send_timeout(target, WM_MOUSEMOVE, 0, lparam_xy(pt.x, pt.y).0);
+        let align = |v: i32| -> i32 {
+            if v == 0 { 0 } else { v.signum() * (v.abs() / 120).max(1) * 120 }
+        };
+        let lparam = lparam_xy(sx, sy).0 as usize;
+        if dy != 0 {
+            let packed = (align(dy) as u32) << 16;
+            if send_checked(target, WM_MOUSEWHEEL, packed as usize, lparam as isize).is_none() {
+                return -111;
+            }
+        }
+        if dx != 0 {
+            let packed = (align(dx) as u32) << 16;
+            if send_checked(target, WM_MOUSEHWHEEL, packed as usize, lparam as isize).is_none() {
+                return -112;
+            }
+        }
+    }
+    1
+}
+
+unsafe fn do_drag(root: HWND, s: &SharedState) -> i32 {
+    let fx = s.x.load(Ordering::Relaxed);
+    let fy = s.y.load(Ordering::Relaxed);
+    let tx = s.x2.load(Ordering::Relaxed);
+    let ty = s.y2.load(Ordering::Relaxed);
+    let steps = s.count.load(Ordering::Relaxed).clamp(2, 40) as i32;
+    let ftarget = find_child_at(root, fx, fy);
+    let ftarget = if ftarget.0.is_null() { root } else { ftarget };
+    let screen_pt = |x: i32, y: i32| {
+        let mut p = POINT { x, y };
+        unsafe {
+            let _ = ScreenToClient(ftarget, &mut p);
+        }
+        lparam_xy(p.x, p.y).0
+    };
+
+    unsafe {
+        set_virtual_focus_inner(ftarget);
+        s.x.store(fx, Ordering::Relaxed);
+        s.y.store(fy, Ordering::Relaxed);
+        let lp0 = screen_pt(fx, fy);
+        let _ = send_timeout(ftarget, WM_MOUSEMOVE, 0, lp0);
+        let ht = send_timeout(ftarget, WM_NCHITTEST, 0, lparam_xy(fx, fy).0).0 as u32 & 0xFFFF;
+        let ht = if ht == 0 { 1 } else { ht };
+        let _ = send_timeout(ftarget, WM_MOUSEACTIVATE, root.0 as usize, ((ht as u32) | ((WM_LBUTTONDOWN as u32) << 16)) as isize);
+
+        V_LBUTTON.store(true, Ordering::Relaxed);
+        if send_checked(ftarget, WM_LBUTTONDOWN, 0x0001, lp0).is_none() {
+            V_LBUTTON.store(false, Ordering::Relaxed);
+            return -120;
+        }
+        std::thread::sleep(Duration::from_millis(18));
+        for i in 1..=steps {
+            let t = i as f32 / steps as f32;
+            let cx = fx + ((tx - fx) as f32 * t).round() as i32;
+            let cy = fy + ((ty - fy) as f32 * t).round() as i32;
+            s.x.store(cx, Ordering::Relaxed);
+            s.y.store(cy, Ordering::Relaxed);
+            let lp = screen_pt(cx, cy);
+            if send_checked(ftarget, WM_MOUSEMOVE, 0x0001, lp).is_none() {
+                V_LBUTTON.store(false, Ordering::Relaxed);
+                return -121;
+            }
+            std::thread::sleep(Duration::from_millis(14));
+        }
+        let lpend = screen_pt(tx, ty);
+        let up_ok = send_checked(ftarget, WM_LBUTTONUP, 0, lpend).is_some();
+        V_LBUTTON.store(false, Ordering::Relaxed);
+        if !up_ok {
+            return -122;
+        }
+    }
     1
 }
 
@@ -385,6 +609,7 @@ unsafe fn do_key(root: HWND, s: &SharedState) -> i32 {
     let vk = s.vk.load(Ordering::Relaxed);
     let mods = s.mods.load(Ordering::Relaxed);
     let target = resolve_key_target(root, s.target_hwnd.load(Ordering::Relaxed));
+    unsafe { set_virtual_focus_inner(target) };
 
     if mods & MOD_CTRL != 0 {
         V_CTRL.store(true, Ordering::Relaxed);
@@ -485,11 +710,14 @@ unsafe fn do_text(root: HWND, s: &SharedState) -> i32 {
     if len == 0 {
         return 0;
     }
+    unsafe { set_virtual_focus_inner(target) };
     // Runs ON the target UI thread inside the target process: local pointers are 100% valid.
     let mut cls = [0u16; 64];
     let n = GetClassNameW(target, &mut cls).max(0) as usize;
     let cls_name = String::from_utf16_lossy(&cls[..n]).to_lowercase();
-    if cls_name == "edit" || cls_name.starts_with("richedit") {
+    // RichEditD2DPT (WinUI Notepad) reports WM_SETTEXT success while wiping content without writing it.
+    // Route it to the VK_PACKET keystroke path instead; classic EDIT/RichEdit keep exact read-modify-write.
+    if cls_name == "edit" || (cls_name.starts_with("richedit") && cls_name != "richeditd2dpt") {
         let cur_len = send_timeout(target, 0x000E /* WM_GETTEXTLENGTH */, 0, 0).0.max(0) as usize;
         let cap_chars = cur_len.saturating_add(4096).min(65_000);
         let mut existing = vec![0u16; cap_chars];
@@ -544,8 +772,90 @@ unsafe fn do_text(root: HWND, s: &SharedState) -> i32 {
         }
         return len as i32;
     }
-    for i in 0..len {
-        let _ = send_timeout(target, WM_CHAR, s.text[i] as usize, 1);
+    // Non-EDIT custom-drawn controls: send VK-bearing key sequences instead of bare WM_CHAR.
+    // Bare WM_CHAR streams are filtered by active TSF/IME hooks; VK_PACKET is the official
+    // Windows channel for Unicode text injected via keyboard packets (IME/panel style).
+    reset_virtuals();
+    let hkl = unsafe { GetKeyboardLayout(0) };
+    let key_down_up = |vk: u32, ch: u16| -> bool {
+        let sc = unsafe { MapVirtualKeyW(vk, MAP_VIRTUAL_KEY_TYPE(0)) } << 16;
+        let lparam_down = ((sc | 1) & 0xFFFF_FFFF) as isize;
+        if unsafe { send_checked(target, WM_KEYDOWN, vk as usize, lparam_down) }.is_none() {
+            return false;
+        }
+        if ch != 0 {
+            let ok = unsafe { send_checked(target, WM_CHAR, ch as usize, lparam_down) }.is_some();
+            if !ok {
+                return false;
+            }
+        }
+        unsafe {
+            send_checked(target, WM_KEYUP, vk as usize, ((sc | 1 | 0xC000_0000u32) as isize)).is_some()
+        }
+    };
+
+    let mut idx = 0usize;
+    while idx < len {
+        let u = s.text[idx];
+        if (u as u32) >= 0xD800 && (u as u32) <= 0xDFFF || u > 127 {
+            // Non-ASCII run (CJK, emoji surrogate pair, accents): wrap in VK_PACKET down/up.
+            let sc = unsafe { MapVirtualKeyW(0xE7, MAP_VIRTUAL_KEY_TYPE(0)) } << 16;
+            let lp_down = ((sc | 1) & 0xFFFF_FFFF) as isize;
+            if unsafe { send_checked(target, WM_KEYDOWN, 0xE7, lp_down) }.is_none() {
+                return -31000 - idx as i32;
+            }
+            let start_run = idx;
+            while idx < len {
+                let c = s.text[idx];
+                if c <= 127 && (c as u32) < 0xD800 {
+                    break;
+                }
+                if unsafe { send_checked(target, WM_CHAR, c as usize, lp_down) }.is_none() {
+                    let _ = send_checked(target, WM_KEYUP, 0xE7, ((sc | 1 | 0xC000_0000u32) as isize));
+                    return -31100 - idx as i32;
+                }
+                idx += 1;
+            }
+            if idx == start_run {
+                return -31200;
+            }
+            if unsafe { send_checked(target, WM_KEYUP, 0xE7, ((sc | 1 | 0xC000_0000u32) as isize)) }.is_none() {
+                return -31300;
+            }
+        } else {
+            // ASCII or control character: map to virtual key and emit keydown -> WM_CHAR -> keyup.
+            let (vk, ch, need_shift) = if u == b'\n' as u16 || u == 13 {
+                (0x0Du32, 13u16, false)
+            } else if u == 9 {
+                (0x09u32, 9u16, false)
+            } else if u == 8 {
+                (0x08u32, 8u16, false)
+            } else {
+                let ks = unsafe { VkKeyScanExW(u, hkl) };
+                if ks == -1 || (ks as u16 & 0xFF) == 0xFF {
+                    (u as u32, u, false)
+                } else {
+                    let kv = (ks as u16 & 0xFF) as u32;
+                    let sh = (ks as u16 & 0x100) != 0;
+                    (kv, u, sh)
+                }
+            };
+            if need_shift {
+                let sc_sh = unsafe { MapVirtualKeyW(VK_SHIFT.0 as u32, MAP_VIRTUAL_KEY_TYPE(0)) } << 16;
+                if unsafe { send_checked(target, WM_KEYDOWN, VK_SHIFT.0 as usize, ((sc_sh | 1) as isize)) }.is_none() {
+                    return -31400 - idx as i32;
+                }
+            }
+            let ok = key_down_up(vk, ch);
+            if need_shift {
+                let sc_sh = unsafe { MapVirtualKeyW(VK_SHIFT.0 as u32, MAP_VIRTUAL_KEY_TYPE(0)) } << 16;
+                let _ = send_checked(target, WM_KEYUP, VK_SHIFT.0 as usize, (sc_sh | 1 | 0xC000_0000u32) as isize);
+            }
+            if !ok {
+                return -31500 - idx as i32;
+            }
+            idx += 1;
+        }
     }
     len as i32
 }
@@ -578,6 +888,8 @@ unsafe fn execute_agent_cmd(fallback_hwnd: HWND) -> i32 {
         CMD_KEY => do_key(root, s),
         CMD_TEXT => do_text(root, s),
         CMD_FOCUS => do_focus(root, s),
+        CMD_SCROLL => do_scroll(root, s),
+        CMD_DRAG => do_drag(root, s),
         _ => -99,
     }
 }
@@ -631,6 +943,12 @@ fn init_worker() {
         hk!("user32.dll", "SetFocus", ORIG_SETFOCUS, hk_set_focus);
         hk!("user32.dll", "SetForegroundWindow", ORIG_SETFOREGROUND, hk_set_foreground);
         hk!("user32.dll", "SetActiveWindow", ORIG_SETACTIVE, hk_set_active);
+        hk!("user32.dll", "GetMessagePos", ORIG_GETMESSAGEPOS, hk_get_message_pos);
+        hk!("user32.dll", "GetFocus", ORIG_GETFOCUS, hk_get_focus);
+        hk!("user32.dll", "SetCursorPos", ORIG_SETCURSORPOS, hk_set_cursor_pos);
+        hk!("user32.dll", "SetCapture", ORIG_SETCAPTURE, hk_set_capture);
+        hk!("user32.dll", "GetCapture", ORIG_GETCAPTURE, hk_get_capture);
+        hk!("user32.dll", "ReleaseCapture", ORIG_RELEASECAPTURE, hk_release_capture);
 
         shm().init_stage.store(2, Ordering::Relaxed);
     }

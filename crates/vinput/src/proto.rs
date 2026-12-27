@@ -4,13 +4,15 @@ use std::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize};
 // Host and DLL include this exact file so the repr(C) layout never diverges.
 
 pub const SHM_MAGIC: u32 = 0x5056_4531;
-pub const ABI_VERSION: u32 = 3;
+pub const ABI_VERSION: u32 = 4;
 pub const TEXT_CAP: usize = 256;
 
 pub const CMD_CLICK: u32 = 1;
 pub const CMD_KEY: u32 = 2;
 pub const CMD_TEXT: u32 = 3;
 pub const CMD_FOCUS: u32 = 4;
+pub const CMD_SCROLL: u32 = 5;
+pub const CMD_DRAG: u32 = 6;
 
 pub const MOD_CTRL: u32 = 1;
 pub const MOD_SHIFT: u32 = 2;
@@ -44,4 +46,12 @@ pub struct SharedState {
     pub key_virt_hits: AtomicU32,
     pub last_text_after_len: AtomicU32,
     pub last_text_expected_len: AtomicU32,
+
+    // Added in ABI v4: virtual focus and extended mouse coordinates.
+    pub focus_hwnd: AtomicUsize,
+    pub x2: AtomicI32,
+    pub y2: AtomicI32,
+    pub scroll_dx: AtomicI32,
+    pub scroll_dy: AtomicI32,
+    pub owner_pid: AtomicU32,
 }

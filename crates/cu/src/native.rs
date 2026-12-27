@@ -205,7 +205,10 @@ mod windows_impl {
             self.last_seen_cursor = input::cursor_pos();
             // 无论 background 取值如何，绑定本身绝不拉起或激活目标窗口，保持用户当前前台与焦点不变。
             self.sidecar = if background && crate::sidecar::routing_enabled() {
-                crate::sidecar::session_for_pid(pid)
+                crate::sidecar::session_for_pid(pid).or_else(|| {
+                    // 仅在 PRISM_CU_PARALLEL=1 时对已在运行的原生进程尝试自动接管；失败静默回落。
+                    crate::sidecar::auto_attach_existing(pid, bound.hwnd)
+                })
             } else {
                 None
             };
@@ -216,7 +219,7 @@ mod windows_impl {
             self.pinned.or(self.binding)
         }
 
-        /// 实验性 sidecar 路由：仅在后台模式、开关开启且目标由本进程 launch 托管时启用。
+        /// 实验性 sidecar 路由：仅在后台模式、任一实验开关开启且目标已有活跃 sidecar 会话时启用。
         fn active_sidecar(&self) -> Option<std::sync::Arc<crate::sidecar::SidecarSession>> {
             if !self.background || !crate::sidecar::routing_enabled() {
                 return None;
@@ -1155,6 +1158,11 @@ mod windows_impl {
                 ));
             };
             let (px, py) = self.px(x, y);
+            if let Some(sc) = self.active_sidecar() {
+                if sc.scroll(bound.hwnd, px, py, dx, dy).is_ok() {
+                    return Ok("sidecar");
+                }
+            }
             let uia_reason = if uia::is_minimized(bound.hwnd) {
                 // 最小化窗口不在屏幕上：ElementFromPoint 只会命中别的窗口，不能走 UIA。
                 "窗口已最小化，坐标式 UIA 取元素会命中其他窗口".to_string()
@@ -1219,6 +1227,11 @@ mod windows_impl {
             };
             let (fx, fy) = self.px(from.x, from.y);
             let (tx, ty) = self.px(to.x, to.y);
+            if let Some(sc) = self.active_sidecar() {
+                if sc.drag(bound.hwnd, fx, fy, tx, ty, 12).is_ok() {
+                    return Ok("sidecar");
+                }
+            }
             if uia::drag_messages(bound.hwnd, (fx, fy), (tx, ty)) {
                 return Ok("postmessage");
             }
@@ -1378,7 +1391,8 @@ mod windows_impl {
             if let Some(sc) = self.active_sidecar() {
                 if let Some((vk, mods)) = crate::sidecar::key_chord_spec(keys) {
                     if let Some(bound) = self.bound_target() {
-                        if sc.key(bound.hwnd, bound.hwnd, vk, mods).is_ok() {
+                        // target_hwnd 传 0：由 DLL 按虚拟焦点（点击落点聚焦的子控件）解析按键目标。
+                        if sc.key(bound.hwnd, 0, vk, mods).is_ok() {
                             return Ok("sidecar");
                         }
                     }

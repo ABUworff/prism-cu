@@ -243,7 +243,11 @@ node tools/e2e-mcp-selftest.mjs
 
 开启且已注入会话绑定到后台 `attach` 后，`background_point_click` / `background_type` / `background_key` 优先返回 `"sidecar"` 通道，失败或会话禁用时自动回落原后台路径；关闭开关或释放会话只把共享内存 `enabled` 置 0 透传，不强行卸载 DLL。屏外端到端测试：`cargo build -p prism-vinput` 后，设 `PRISM_CU_DESKTOP_TESTS=1` 与 `PRISM_CU_SIDECAR_TEST_EXE` 运行 `cargo test -p prism-cu --features native --test sidecar_switch`。
 
-另有独立的并发实验开关 `PRISM_CU_PARALLEL=1`（默认关闭，不要求同时打开 `PRISM_CU_SIDECAR`）：开启后允许调用 `sidecar::attach_existing(pid, hwnd)` 显式接管**已经在运行的非黑名单原生进程**（接管时通过远程 `LoadLibraryW` 注入同一 DLL，共享内存名按进程 PID 约定），支持多个原生进程各自绑定独立的 `NativeDesktop(background=true)` 并发执行后台点击/打字/组合键；元素序号 `background_click` 在会话激活时也走虚拟光标点位点击。黑名单除浏览器与系统进程外同样拦截命令行外壳；提权目标、本进程自身拒绝注入。接管会话释放或 `close_gracefully` 只把 `enabled` 置 0 透传，**不会终止目标进程或向其发送 `WM_CLOSE`**。对应端到端测试：`--test parallel_switch`。
+另有独立的并发实验开关 `PRISM_CU_PARALLEL=1`（默认关闭，不要求同时打开 `PRISM_CU_SIDECAR`）：开启后允许调用 `sidecar::attach_existing(pid, hwnd)` 显式接管**已经在运行的非黑名单原生进程**，且后台 `NativeDesktop::attach` 对已运行原生目标会自动尝试接管（DLL 缺失、黑名单、提权或注入失败均静默回落原后台路径，不影响绑定本身）。接管通过远程 `LoadLibraryW` 注入 DLL，共享内存名按进程 PID 约定；会话释放后再次接管同一进程时，若旧宿主已退出或仅为本进程旧会话遗留映射，会复用目标内已加载 DLL 的共享内存而不重复注入（复用前先对齐指令序号并清空虚拟焦点，绝不补执行旧指令；若映射属于另一个仍存活的宿主进程则拒绝抢占）。支持多个原生进程各自绑定独立的 `NativeDesktop(background=true)` 并发执行后台输入。
+
+sidecar 通道现覆盖 `background_point_click`、`background_click`（按序号）、`background_type`、`background_key`、`background_scroll` 与 `background_drag`，成功返回 `"sidecar"` 并在失败时回落（文本已部分写入时不盲目重发）。DLL 除 `GetCursorPos` / `GetKeyState` / `GetAsyncKeyState` / `GetKeyboardState` 与抢焦拦截外，还虚拟化 `GetMessagePos` 与 `GetFocus`：点击落点自动维护进程内虚拟键盘焦点（投递虚拟 `WM_SETFOCUS`/`WM_KILLFOCUS` 但绝不改变 OS 真实焦点与前台），`background_key` 自动路由到该虚拟焦点子窗口；非前台/非标准自绘输入框（非标准 `EDIT` 类名，以及 Win11 记事本的 `RichEditD2DPT`——后者对 `WM_SETTEXT` 会假成功清空原文）改走 `VK_PACKET` 包裹的 `WM_KEYDOWN`/`WM_CHAR`/`WM_KEYUP` 逐键序列，绕开输入法对孤立 `WM_CHAR` 流的截流并避开危险 `WM_SETTEXT`。在 agent 消息处理上下文内，目标程序调用 `SetCapture`/`ReleaseCapture` 与 `SetCursorPos` 被拦截虚拟化，不会捕获用户物理鼠标或挪动真实光标。
+
+黑名单除浏览器与系统进程外同样拦截命令行外壳；提权目标、本进程自身拒绝注入。接管会话释放或 `close_gracefully` 只把 `enabled` 置 0 透传，**不会终止目标进程或向其发送 `WM_CLOSE`**。对应端到端测试：`--test parallel_switch`、`--test deep_sidecar`、`--test parallel_soak`（均需 `PRISM_CU_DESKTOP_TESTS=1` 与 `PRISM_CU_SIDECAR_TEST_EXE`；测试二进制目录较深时请用 `PRISM_CU_SIDECAR_DLL` 指定编译出的 DLL 路径）。真实系统记事本双窗口并发验收另需 `PRISM_CU_REAL_NOTEPAD=1` 运行 `--test real_notepad_parallel`（只操作本次新出现的记事本窗口并在结束后清理）。
 
 ## 目录结构
 

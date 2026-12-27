@@ -515,6 +515,7 @@ impl SidecarSession {
         vk: u32,
         mods: u32,
         text: &str,
+        ext: (i32, i32, i32, i32),
     ) -> Result<i32, String> {
         if !self.is_ready() {
             return Err("sidecar 会话未启用或已释放".into());
@@ -533,6 +534,10 @@ impl SidecarSession {
             (*s).count.store(count, Ordering::Relaxed);
             (*s).vk.store(vk, Ordering::Relaxed);
             (*s).mods.store(mods, Ordering::Relaxed);
+            (*s).x2.store(ext.0, Ordering::Relaxed);
+            (*s).y2.store(ext.1, Ordering::Relaxed);
+            (*s).scroll_dx.store(ext.2, Ordering::Relaxed);
+            (*s).scroll_dy.store(ext.3, Ordering::Relaxed);
             let units: Vec<u16> = text.encode_utf16().take(TEXT_CAP - 1).collect();
             for i in 0..TEXT_CAP {
                 std::ptr::write_volatile(
@@ -576,6 +581,7 @@ impl SidecarSession {
             0,
             0,
             "",
+            (0, 0, 0, 0),
         )?;
         if ret > 0 {
             Ok(())
@@ -597,6 +603,7 @@ impl SidecarSession {
             vk,
             mods,
             "",
+            (0, 0, 0, 0),
         )?;
         if ret > 0 {
             Ok(())
@@ -626,6 +633,7 @@ impl SidecarSession {
                 0,
                 0,
                 chunk,
+                (0, 0, 0, 0),
             );
             match r {
                 Ok(v) if v == expected => {}
@@ -644,6 +652,38 @@ impl SidecarSession {
             }
         }
         Ok(())
+    }
+
+    pub fn scroll(&self, root_hwnd: u64, x: i32, y: i32, dx: i32, dy: i32) -> Result<(), String> {
+        let _guard = lock_unpoisoned(&self.cmd_lock);
+        let ret = self.send_locked(
+            CMD_SCROLL, root_hwnd, 0, x, y, 0, 1, 0, 0, "", (0, 0, dx, dy),
+        )?;
+        if ret > 0 { Ok(()) } else { Err(format!("sidecar scroll 返回 {ret}")) }
+    }
+
+    pub fn drag(
+        &self,
+        root_hwnd: u64,
+        fx: i32,
+        fy: i32,
+        tx: i32,
+        ty: i32,
+        steps: u32,
+    ) -> Result<(), String> {
+        let _guard = lock_unpoisoned(&self.cmd_lock);
+        let ret = self.send_locked(
+            CMD_DRAG, root_hwnd, 0, fx, fy, 0, steps.clamp(2, 40), 0, 0, "", (tx, ty, 0, 0),
+        )?;
+        if ret > 0 { Ok(()) } else { Err(format!("sidecar drag 返回 {ret}")) }
+    }
+
+    pub fn set_virtual_focus(&self, root_hwnd: u64, target_hwnd: u64) -> Result<(), String> {
+        let _guard = lock_unpoisoned(&self.cmd_lock);
+        let ret = self.send_locked(
+            CMD_FOCUS, root_hwnd, target_hwnd, 0, 0, 0, 1, 0, 0, "", (0, 0, 0, 0),
+        )?;
+        if ret > 0 { Ok(()) } else { Err(format!("sidecar focus 返回 {ret}")) }
     }
 
     pub fn close_gracefully(&self, timeout: Duration) -> bool {
@@ -752,6 +792,7 @@ pub fn launch_with_dll(command: &mut Command, dll_path: &Path) -> Result<Arc<Sid
         std::ptr::write_bytes(s, 0, 1);
         (*s).magic.store(SHM_MAGIC, Ordering::Release);
         (*s).abi_version.store(ABI_VERSION, Ordering::Release);
+        (*s).owner_pid.store(std::process::id(), Ordering::Relaxed);
         (*s).enabled.store(1, Ordering::Release);
 
         command
@@ -900,12 +941,7 @@ pub fn attach_existing_with_dll(
         if map_h.is_null() {
             return Err(format!("CreateFileMappingW 失败：{}", std::io::Error::last_os_error()));
         }
-        if std::io::Error::last_os_error().raw_os_error() == Some(ERROR_ALREADY_EXISTS) {
-            CloseHandle(map_h);
-            return Err(format!(
-                "进程 {pid} 的 sidecar 共享内存已存在（可能被其他宿主占用）"
-            ));
-        }
+        let already_exists = std::io::Error::last_os_error().raw_os_error() == Some(ERROR_ALREADY_EXISTS);
         let view = MapViewOfFile(
             map_h,
             FILE_MAP_ALL_ACCESS,
@@ -918,11 +954,40 @@ pub fn attach_existing_with_dll(
             return Err("MapViewOfFile 失败".into());
         }
         let s = view as *mut SharedState;
-        std::ptr::write_bytes(s, 0, 1);
-        (*s).magic.store(SHM_MAGIC, Ordering::Release);
-        (*s).abi_version.store(ABI_VERSION, Ordering::Release);
+        let mut reuse_live_dll = false;
+        if already_exists {
+            let magic = (*s).magic.load(Ordering::Acquire);
+            let abi = (*s).abi_version.load(Ordering::Relaxed);
+            let owner = (*s).owner_pid.load(Ordering::Relaxed);
+            if magic != SHM_MAGIC || abi != ABI_VERSION {
+                UnmapViewOfFile(view);
+                CloseHandle(map_h);
+                return Err(format!("进程 {pid} 的共享内存被不兼容的映射占用，拒绝接管"));
+            }
+            if owner != 0 && owner != std::process::id() && pid_process_alive(owner) {
+                UnmapViewOfFile(view);
+                CloseHandle(map_h);
+                return Err(format!("进程 {pid} 正被另一个活跃宿主（pid={owner}）接管"));
+            }
+            // Previous session released or crashed: the in-target DLL view keeps the section alive.
+            // Reuse it without injecting a second DLL copy.
+            reuse_live_dll = (*s).init_stage.load(Ordering::Acquire) >= 2;
+            if !reuse_live_dll {
+                std::ptr::write_bytes(s, 0, 1);
+                (*s).magic.store(SHM_MAGIC, Ordering::Release);
+                (*s).abi_version.store(ABI_VERSION, Ordering::Release);
+            }
+        } else {
+            std::ptr::write_bytes(s, 0, 1);
+            (*s).magic.store(SHM_MAGIC, Ordering::Release);
+            (*s).abi_version.store(ABI_VERSION, Ordering::Release);
+        }
+        // Disable input and align command counters before re-enabling, so stale queued commands never replay.
         (*s).enabled.store(0, Ordering::Release);
+        (*s).owner_pid.store(std::process::id(), Ordering::Relaxed);
         (*s).root_hwnd.store(root, Ordering::Relaxed);
+        (*s).cmd_done.store((*s).cmd_requested.load(Ordering::Relaxed), Ordering::Relaxed);
+        (*s).focus_hwnd.store(0, Ordering::Relaxed);
 
         let cleanup = || {
             (*s).enabled.store(0, Ordering::Release);
@@ -930,9 +995,11 @@ pub fn attach_existing_with_dll(
             CloseHandle(map_h);
         };
 
-        if let Err(e) = inject_library(pid, &dll_canon) {
-            cleanup();
-            return Err(e);
+        if !reuse_live_dll {
+            if let Err(e) = inject_library(pid, &dll_canon) {
+                cleanup();
+                return Err(e);
+            }
         }
 
         let init_deadline = Instant::now() + Duration::from_secs(8);
@@ -963,6 +1030,32 @@ pub fn attach_existing_with_dll(
         });
         lock_unpoisoned(registry()).insert(pid, Arc::downgrade(&session));
         Ok(session)
+    }
+}
+
+/// 后台自动接管入口：仅在 `PRISM_CU_PARALLEL=1` 时尝试，DLL 缺失、黑名单、提权或注入失败
+/// 一律返回 `None` 并写 debug 日志，由调用方回落原有后台路径，绝不因实验通道失败阻断绑定。
+pub fn auto_attach_existing(pid: u32, hwnd: u64) -> Option<Arc<SidecarSession>> {
+    if !parallel_switch_enabled() || hwnd == 0 {
+        return None;
+    }
+    if let Some(existing) = session_for_pid(pid) {
+        return Some(existing);
+    }
+    let Some(dll) = default_dll_path() else {
+        tracing::debug!(pid, "sidecar DLL 路径不可用，跳过自动接管");
+        return None;
+    };
+    if !dll.is_file() {
+        tracing::debug!(pid, dll = %dll.display(), "prism_vinput.dll 不在主程序旁，跳过自动接管");
+        return None;
+    }
+    match attach_existing_with_dll(pid, Some(hwnd), &dll) {
+        Ok(session) => Some(session),
+        Err(err) => {
+            tracing::debug!(pid, %err, "后台自动接管未完成，回落原后台通道");
+            None
+        }
     }
 }
 

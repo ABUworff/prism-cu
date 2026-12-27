@@ -334,8 +334,12 @@ fn parallel_switch_attach_existing_and_multi_target_concurrency() {
 
     // 5. 全程用户前台与物理光标不动，三个目标均未抢到前台。
     let cursor_after = prism_cu::input::cursor_pos();
-    assert!((cursor_after.x - cursor_before.x).abs() <= 4);
-    assert!((cursor_after.y - cursor_before.y).abs() <= 4);
+    let fg_mid = uia::foreground().map(|w| w.id);
+    assert!(
+        (cursor_after.x - cursor_before.x).abs() <= 4 && (cursor_after.y - cursor_before.y).abs() <= 4,
+        "物理光标发生位移：before=({},{}) after=({},{})，fg_before={fg_before:?} fg_now={fg_mid:?}",
+        cursor_before.x, cursor_before.y, cursor_after.x, cursor_after.y
+    );
     assert_eq!(uia::foreground().map(|w| w.id), fg_before, "并发期间前台窗口发生变化");
     for &root in &roots {
         assert_ne!(uia::foreground().map(|w| w.id), Some(root));
